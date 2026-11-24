@@ -1,4 +1,10 @@
 mod selection_paint;
+#[path = "inline_style.rs"]
+mod inline_style;
+
+#[cfg(test)]
+pub(super) use inline_style::COMBINED_HIGHLIGHT_INPUTS;
+pub(super) use inline_style::{InlineHighlight, combine_highlights, link_highlights, text_runs};
 
 use super::state::ParagraphRows;
 #[cfg(target_family = "wasm")]
@@ -22,8 +28,8 @@ use gpui::{
     AnyTooltip, App, BorderStyle, Bounds, ClickEvent, CursorStyle, Edges, Element, ElementId,
     ForegroundExecutor, Global, GlobalElementId, Half, HighlightStyle, Hitbox, HitboxBehavior,
     Hsla, InspectorElementId, LayoutId, MouseButton, MouseClickEvent, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyleRefinement, StyledText, Task,
-    TextAlign, TextLayout, TextRun, TextStyle, Window, point, px, size,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, Task, TextAlign,
+    TextLayout, TextRun, TextStyle, Window, point, px, size,
 };
 
 use crate::{
@@ -38,20 +44,6 @@ use crate::{
     text::text_view::{LinkClickHandlerFn, handle_link_click},
     text_selection::text_rows_extent,
 };
-
-/// The style applied to one range of inline text.
-///
-/// A [`HighlightStyle`] carries no font family, so the family an inline code
-/// span is set in rides beside it; `None` keeps the family of the enclosing
-/// text style.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct InlineHighlight {
-    pub(super) style: HighlightStyle,
-    pub(super) font_family: Option<SharedString>,
-    pub(super) font_size_scale: Option<f32>,
-    /// Typography and box refinements for an inline code span.
-    pub(super) code_style: Option<StyleRefinement>,
-}
 
 impl InlineHighlight {
     pub(super) fn font_size(&self, body: Pixels, rem_size: Pixels) -> Pixels {
@@ -105,78 +97,6 @@ impl InlineHighlight {
         }
         insets
     }
-
-    /// Layers `other` over `self`, the way [`HighlightStyle::highlight`] does.
-    fn highlight(mut self, other: &InlineHighlight) -> Self {
-        self.style = self.style.highlight(other.style);
-        if other.font_family.is_some() {
-            self.font_family = other.font_family.clone();
-        }
-        if other.font_size_scale.is_some() {
-            self.font_size_scale = other.font_size_scale;
-        }
-        if other.code_style.is_some() {
-            self.code_style = other.code_style.clone();
-        }
-        self
-    }
-}
-
-impl From<HighlightStyle> for InlineHighlight {
-    fn from(style: HighlightStyle) -> Self {
-        Self {
-            style,
-            font_family: None,
-            font_size_scale: None,
-            code_style: None,
-        }
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(super) static COMBINED_HIGHLIGHT_INPUTS: Cell<usize> = const { Cell::new(0) };
-}
-
-/// Merges two highlight lists over one text into non-overlapping ranges,
-/// cutting at every endpoint of every input range. Same sweep as
-/// [`gpui::combine_highlights`], for [`InlineHighlight`] payloads.
-pub(super) fn combine_highlights(
-    a: impl IntoIterator<Item = (Range<usize>, InlineHighlight)>,
-    b: impl IntoIterator<Item = (Range<usize>, InlineHighlight)>,
-) -> Vec<(Range<usize>, InlineHighlight)> {
-    let mut endpoints = Vec::new();
-    let mut highlights = Vec::new();
-    for (range, highlight) in a.into_iter().chain(b) {
-        #[cfg(test)]
-        COMBINED_HIGHLIGHT_INPUTS.with(|inputs| inputs.set(inputs.get() + 1));
-        if !range.is_empty() {
-            let id = highlights.len();
-            endpoints.push((range.start, id, true));
-            endpoints.push((range.end, id, false));
-            highlights.push(highlight);
-        }
-    }
-    endpoints.sort_unstable_by_key(|(position, _, _)| *position);
-
-    let mut combined = Vec::new();
-    let mut active: Vec<usize> = Vec::new();
-    let mut ix = 0;
-    for (position, id, is_start) in endpoints {
-        if position > ix && !active.is_empty() {
-            let style = active.iter().fold(InlineHighlight::default(), |acc, id| {
-                acc.highlight(&highlights[*id])
-            });
-            combined.push((ix..position, style));
-        }
-        ix = position;
-        if is_start {
-            active.push(id);
-        } else {
-            active.retain(|active_id| *active_id != id);
-        }
-    }
-    combined
 }
 
 /// Layers host foregrounds after mark/link styling, independent of where a
@@ -280,43 +200,6 @@ where
     combined.into()
 }
 
-/// Builds the [`TextRun`]s for `text_len` bytes of inline text: each
-/// highlight refines `default_style` over its range, and a highlight that
-/// names a font family shapes its run in that family.
-pub(super) fn text_runs(
-    text_len: usize,
-    default_style: &TextStyle,
-    highlights: &[(Range<usize>, InlineHighlight)],
-) -> Vec<TextRun> {
-    let mut runs = Vec::with_capacity(highlights.len() * 2 + 1);
-    let mut ix = 0;
-    for (range, highlight) in highlights {
-        if ix < range.start {
-            runs.push(default_style.clone().to_run(range.start - ix));
-        }
-        let mut style = default_style.clone().highlight(highlight.style);
-        if let Some(code) = &highlight.code_style {
-            // Font size is handled by the shaped fragment, not by a TextRun.
-            style.font_features = code
-                .text
-                .font_features
-                .clone()
-                .unwrap_or(style.font_features);
-            style.font_fallbacks = code.text.font_fallbacks.clone().or(style.font_fallbacks);
-        }
-        let mut run = style.to_run(range.len());
-        if let Some(family) = &highlight.font_family {
-            run.font.family = family.clone();
-        }
-        runs.push(run);
-        ix = range.end;
-    }
-    if ix < text_len {
-        runs.push(default_style.to_run(text_len - ix));
-    }
-    runs
-}
-
 pub(super) fn code_insets(
     highlights: &[(Range<usize>, InlineHighlight)],
     font_size: Pixels,
@@ -390,6 +273,8 @@ pub(super) struct Inline {
     /// The start of a pending reveal, when it is in this text.
     reveal: Option<RevealAt>,
     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
+    link_hooks: super::text_view::LinkHooks,
+    dashed_links: Vec<(Range<usize>, gpui::Hsla)>,
     link_tooltip: bool,
     /// What this frame's layout was shaped with, to hand the shaped text to
     /// the next frame (see [`RetainedLayout`]).
@@ -761,10 +646,7 @@ impl Inline {
         highlights: Vec<(Range<usize>, InlineHighlight)>,
         link_click_handler: Option<Arc<LinkClickHandlerFn>>,
     ) -> Self {
-        let text = state
-            .lock()
-            .map(|state| state.text.clone())
-            .unwrap_or_default();
+        let text = state.lock().map(|state| state.text.clone()).unwrap_or_default();
 
         Self {
             links: Rc::new(links),
@@ -779,12 +661,19 @@ impl Inline {
             range_backgrounds: Vec::new(),
             reveal: None,
             link_click_handler,
+            link_hooks: super::text_view::LinkHooks::default(),
+            dashed_links: Vec::new(),
             link_tooltip: false,
             retained_key: None,
             handed_over: false,
             editor_piece: None,
             state,
         }
+    }
+
+    pub(super) fn link_hooks(mut self, hooks: super::text_view::LinkHooks) -> Self {
+        self.link_hooks = hooks;
+        self
     }
 
     /// Use the resolved style captured by a deferred parent layout.
@@ -890,17 +779,64 @@ impl Inline {
     /// Get link at given mouse position.
     fn link_for_position(
         layout: &TextLayout,
-        links: &Vec<(Range<usize>, LinkMark)>,
+        links: &[(Range<usize>, LinkMark)],
         position: Point<Pixels>,
+        align: gpui::TextAlign,
     ) -> Option<LinkMark> {
-        let offset = layout.index_for_position(position).ok()?;
-        for (range, link) in links.iter() {
-            if range.contains(&offset) {
-                return Some(link.clone());
-            }
-        }
+        links.iter().find_map(|(range, link)| {
+            Self::link_bounds(layout, range, align)
+                .iter()
+                .any(|bounds| bounds.contains(&position))
+                .then(|| link.clone())
+        })
+    }
 
-        None
+    fn link_bounds(layout: &TextLayout, range: &Range<usize>, align: gpui::TextAlign) -> Vec<Bounds<Pixels>> {
+        let mut rows = Vec::new();
+        let bounds = layout.bounds();
+        let mut y = bounds.top();
+        let mut hard_line_start = 0;
+        for line in layout.line_layouts() {
+            let unwrapped = &line.unwrapped_layout;
+            let mut start = 0;
+            let mut start_x = px(0.);
+            // A wrap boundary belongs to the next visual row. Caret positions
+            // deliberately allow the previous row's end, so cannot be used here.
+            for (end, end_x) in line
+                .wrap_boundaries
+                .iter()
+                .map(|boundary| {
+                    let glyph = &unwrapped.runs[boundary.run_ix].glyphs[boundary.glyph_ix];
+                    (glyph.index, glyph.position.x)
+                })
+                .chain([(unwrapped.len, unwrapped.width)])
+            {
+                let from = range.start.max(hard_line_start + start);
+                let to = range.end.min(hard_line_start + end);
+                if from < to {
+                    let width = end_x - start_x;
+                    let aligned_x = bounds.left()
+                        + match align {
+                            gpui::TextAlign::Left => px(0.),
+                            gpui::TextAlign::Center => (bounds.size.width - width) / 2.,
+                            gpui::TextAlign::Right => bounds.size.width - width,
+                        };
+                    let left = unwrapped.x_for_index(from - hard_line_start).max(start_x).min(end_x);
+                    let right = unwrapped.x_for_index(to - hard_line_start).max(left).min(end_x);
+                    if right > left {
+                        rows.push(Bounds::from_corners(
+                            point(aligned_x + left - start_x, y),
+                            point(aligned_x + right - start_x, y + layout.line_height()),
+                        ));
+                    }
+                }
+                start = end;
+                start_x = end_x;
+                y += layout.line_height();
+            }
+            hard_line_start += unwrapped.len + 1;
+        }
+        rows
     }
 
     fn prepaint_link_tooltip(&mut self, hitbox: &Hitbox, window: &mut Window, cx: &mut App) {
@@ -920,7 +856,9 @@ impl Inline {
         {
             return;
         }
-        let Some(link) = Self::link_for_position(self.styled_text.layout(), &self.links, position)
+        let text_align = window.text_style().text_align;
+        let Some(link) =
+            Self::link_for_position(self.styled_text.layout(), &self.links, position, text_align)
         else {
             return;
         };
@@ -954,7 +892,7 @@ impl Inline {
                 let position = window.mouse_position();
                 !window.last_input_was_keyboard()
                     && bounds.contains(&position)
-                    && Self::link_for_position(&layout, &links, position).is_some()
+                    && Self::link_for_position(&layout, &links, position, text_align).is_some()
             }),
         });
     }
@@ -964,11 +902,15 @@ impl Inline {
         layout: &TextLayout,
         links: &[(Range<usize>, LinkMark)],
         position: Point<Pixels>,
+        align: gpui::TextAlign,
     ) -> Option<Range<usize>> {
-        let offset = layout.index_for_position(position).ok()?;
         links
             .iter()
-            .find(|(range, _)| range.contains(&offset))
+            .find(|(range, _)| {
+                Self::link_bounds(layout, range, align)
+                    .iter()
+                    .any(|bounds| bounds.contains(&position))
+            })
             .map(|(range, _)| range.clone())
     }
 
@@ -1037,14 +979,8 @@ impl Inline {
             return (
                 is_selectable,
                 true,
-                selection_for_multi_click(
-                    &self.text,
-                    text_layout,
-                    *bounds,
-                    selection.pos,
-                    selection.kind,
-                )
-                .map(Selection::from),
+                selection_for_multi_click(&self.text, text_layout, *bounds, selection.pos, selection.kind)
+                    .map(Selection::from),
             );
         }
 
@@ -1187,7 +1123,50 @@ impl Element for Inline {
             .text_style
             .clone()
             .unwrap_or_else(|| window.text_style());
-        let runs = text_runs(self.text.len(), &text_style, &self.highlights);
+        let mut highlights = self.highlights.clone();
+        self.dashed_links.clear();
+        let mut dashed_ranges = Vec::new();
+        if let Some(style) = &self.link_hooks.style {
+            let overrides = self
+                .links
+                .iter()
+                .map(|(range, link)| {
+                    let style = style(&link.url, cx);
+                    if style.underline == super::text_view::LinkUnderline::Dashed {
+                        dashed_ranges.push(range.clone());
+                    }
+                    (
+                        range.clone(),
+                        InlineHighlight::from(HighlightStyle {
+                            color: style.color,
+                            underline: Some(gpui::UnderlineStyle {
+                                thickness: px(if style.underline == super::text_view::LinkUnderline::Solid {
+                                    1.
+                                } else {
+                                    0.
+                                }),
+                                color: style.color,
+                                wavy: false,
+                            }),
+                            ..Default::default()
+                        }),
+                    )
+                })
+                .collect::<Vec<_>>();
+            highlights = link_highlights(highlights, overrides);
+        }
+        let runs = text_runs(self.text.len(), &text_style, &highlights);
+        let mut offset = 0;
+        for run in &runs {
+            for range in &dashed_ranges {
+                let start = range.start.max(offset);
+                let end = range.end.min(offset + run.len);
+                if start < end {
+                    self.dashed_links.push((start..end, run.color));
+                }
+            }
+            offset += run.len;
+        }
 
         // Reuse the previous frame's shaped text when it was shaped from the
         // same text, runs and style; `StyledText` consumes its runs on every
@@ -1273,6 +1252,31 @@ impl Element for Inline {
         }
         _ = text_layout.paint_background(window, cx);
 
+        let text_align = window.text_style().text_align;
+        for (range, color) in &self.dashed_links {
+            for bounds in Self::link_bounds(&text_layout, range, text_align) {
+                let mut x = bounds.left();
+                let y = bounds.bottom() - px(2.);
+                while x < bounds.right() {
+                    window.paint_quad(gpui::fill(
+                        Bounds::from_corners(
+                            point(x, y),
+                            point((x + px(4.)).min(bounds.right()), y + px(1.)),
+                        ),
+                        *color,
+                    ));
+                    x += px(7.);
+                }
+            }
+        }
+        if self.link_hooks.hover.is_some() {
+            for (range, link) in self.links.iter() {
+                for bounds in Self::link_bounds(&text_layout, range, text_align) {
+                    self.link_hooks.register_hover(link, bounds, hitbox, window);
+                }
+            }
+        }
+
         // layout selections
         let (is_selectable, is_selection, selection) =
             self.layout_selections(&text_layout, &bounds, cx);
@@ -1309,7 +1313,12 @@ impl Element for Inline {
         let hovered_link = hitbox
             .is_hovered(window)
             .then(|| {
-                Self::link_range_for_position(&text_layout, &self.links, window.mouse_position())
+                Self::link_range_for_position(
+                    &text_layout,
+                    &self.links,
+                    window.mouse_position(),
+                    text_align,
+                )
             })
             .flatten();
         if hovered_link.is_some() {
@@ -1351,7 +1360,7 @@ impl Element for Inline {
                 .unwrap_or_else(|| crate::Theme::global(cx).tokens.colors.selection);
             selection_paint::visit(
                 &text_layout,
-                window.text_style().text_align,
+                text_align,
                 selection.start.min(selection.end)..selection.start.max(selection.end),
                 window.content_mask().bounds,
                 &mut state.selection_rows,
@@ -1417,10 +1426,7 @@ impl Element for Inline {
                     .paragraph_rows
                     .or_else(|| line_bounds.map(ParagraphRows::single));
                 move |event: &MouseDownEvent, phase, window, cx| {
-                    if !phase.bubble()
-                        || !hitbox.is_hovered(window)
-                        || event.button != MouseButton::Left
-                    {
+                    if !phase.bubble() || !hitbox.is_hovered(window) || event.button != MouseButton::Left {
                         return;
                     }
 
@@ -1450,13 +1456,9 @@ impl Element for Inline {
                         _ => return,
                     };
 
-                    let Some(range) = selection_for_multi_click(
-                        &text,
-                        &text_layout,
-                        hitbox.bounds,
-                        event.position,
-                        kind,
-                    ) else {
+                    let Some(range) =
+                        selection_for_multi_click(&text, &text_layout, hitbox.bounds, event.position, kind)
+                    else {
                         return;
                     };
                     let Some(carets) = range_carets(&text_layout, &range, line_bounds) else {
@@ -1509,8 +1511,12 @@ impl Element for Inline {
                         return;
                     }
 
-                    let updated =
-                        Self::link_range_for_position(&text_layout, &links, event.position);
+                    let updated = Self::link_range_for_position(
+                        &text_layout,
+                        &links,
+                        event.position,
+                        text_align,
+                    );
                     if hovered_link != updated || (link_tooltip && updated.is_some()) {
                         hovered_link = updated;
                         cx.notify(current_view);
@@ -1532,15 +1538,12 @@ impl Element for Inline {
                     if !phase.bubble() || !hitbox.is_hovered(window) {
                         return;
                     }
-                    if text_view_state
-                        .as_ref()
-                        .is_some_and(|state| state.read(cx).has_selection(cx))
-                    {
+                    if text_view_state.as_ref().is_some_and(|state| state.read(cx).has_selection(cx)) {
                         return;
                     }
 
                     if let Some(link) =
-                        Self::link_for_position(&text_layout, &links, event.position)
+                        Self::link_for_position(&text_layout, &links, event.position, text_align)
                     {
                         TextSelection::end(window, cx);
                         cx.stop_propagation();
@@ -1879,7 +1882,7 @@ pub(super) fn point_in_text_selection(
 #[cfg(test)]
 mod fade_highlights_tests {
     use super::*;
-    use gpui::Styled as _;
+    use gpui::{StyleRefinement, Styled as _};
 
     #[test]
     fn fades_text_and_background_only_inside_the_range() {
@@ -2529,22 +2532,12 @@ pub(super) mod test_fonts {
                 underline_thickness: 50.,
                 cap_height: 700.,
                 x_height: 500.,
-                bounding_box: Bounds {
-                    origin: point(0., -200.),
-                    size: size(1000., 1000.),
-                },
+                bounding_box: Bounds { origin: point(0., -200.), size: size(1000., 1000.) },
             }
         }
 
-        fn typographic_bounds(
-            &self,
-            font_id: FontId,
-            _glyph_id: GlyphId,
-        ) -> anyhow::Result<Bounds<f32>> {
-            Ok(Bounds {
-                origin: point(0., 0.),
-                size: size(Self::advance_units(font_id), 700.),
-            })
+        fn typographic_bounds(&self, font_id: FontId, _glyph_id: GlyphId) -> anyhow::Result<Bounds<f32>> {
+            Ok(Bounds { origin: point(0., 0.), size: size(Self::advance_units(font_id), 700.) })
         }
 
         fn advance(&self, font_id: FontId, _glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
@@ -2555,10 +2548,7 @@ pub(super) mod test_fonts {
             Some(GlyphId(ch as u32))
         }
 
-        fn glyph_raster_bounds(
-            &self,
-            _params: &RenderGlyphParams,
-        ) -> anyhow::Result<Bounds<DevicePixels>> {
+        fn glyph_raster_bounds(&self, _params: &RenderGlyphParams) -> anyhow::Result<Bounds<DevicePixels>> {
             Ok(Bounds::default())
         }
 
@@ -2593,10 +2583,7 @@ pub(super) mod test_fonts {
                     });
                     position += advance;
                 }
-                shaped_runs.push(ShapedRun {
-                    font_id: run.font_id,
-                    glyphs,
-                });
+                shaped_runs.push(ShapedRun { font_id: run.font_id, glyphs });
                 run_start += run.len;
             }
             let metrics = self.font_metrics(BODY_ID);
@@ -2611,11 +2598,7 @@ pub(super) mod test_fonts {
             }
         }
 
-        fn recommended_rendering_mode(
-            &self,
-            _font_id: FontId,
-            _font_size: Pixels,
-        ) -> TextRenderingMode {
+        fn recommended_rendering_mode(&self, _font_id: FontId, _font_size: Pixels) -> TextRenderingMode {
             TextRenderingMode::Grayscale
         }
     }
@@ -2624,8 +2607,8 @@ pub(super) mod test_fonts {
 #[cfg(test)]
 mod tests {
     use super::{
-        GlyphBox, InlineHighlight, aligned_row_left, combine_highlights, point_in_text_selection,
-        range_boxes, text_runs,
+        GlyphBox, InlineHighlight, aligned_row_left, combine_highlights, link_highlights,
+        point_in_text_selection, range_boxes, text_runs,
     };
     use gpui::{FontWeight, HighlightStyle, SharedString, TextAlign, TextStyle, point, px};
     use std::ops::Range;
@@ -2641,18 +2624,12 @@ mod tests {
 
     #[test]
     fn text_runs_shape_a_code_highlight_in_its_font_family() {
-        let style = TextStyle {
-            font_family: SharedString::from("Body"),
-            ..Default::default()
-        };
+        let style = TextStyle { font_family: SharedString::from("Body"), ..Default::default() };
         let highlights = vec![(4..8, mono(HighlightStyle::default()))];
 
         let runs = text_runs(12, &style, &highlights);
 
-        let families = runs
-            .iter()
-            .map(|run| (run.len, run.font.family.as_ref()))
-            .collect::<Vec<_>>();
+        let families = runs.iter().map(|run| (run.len, run.font.family.as_ref())).collect::<Vec<_>>();
         assert_eq!(families, vec![(4, "Body"), (4, "Mono"), (4, "Body")]);
     }
 
@@ -2720,10 +2697,8 @@ mod tests {
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         });
-        let combined = combine_highlights(
-            vec![(0..10, bold)],
-            vec![(6..10, mono(HighlightStyle::default()))],
-        );
+        let combined =
+            combine_highlights(vec![(0..10, bold)], vec![(6..10, mono(HighlightStyle::default()))]);
 
         assert_eq!(combined.len(), 2);
         assert_eq!(combined[0].0, 0..6);
@@ -2732,6 +2707,38 @@ mod tests {
         assert_eq!(combined[1].0, 6..10);
         assert_eq!(combined[1].1.style.font_weight, Some(FontWeight::BOLD));
         assert_eq!(combined[1].1.font_family.as_deref(), Some("Mono"));
+    }
+
+    #[test]
+    fn link_layer_does_not_depend_on_activation_order() {
+        let original = gpui::rgb(0x123abc).into();
+        let custom = gpui::rgb(0xab3456).into();
+        let base = InlineHighlight::from(HighlightStyle {
+            color: Some(original),
+            underline: Some(gpui::UnderlineStyle {
+                thickness: px(1.),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let overlay = InlineHighlight::from(HighlightStyle {
+            color: Some(custom),
+            underline: Some(gpui::UnderlineStyle {
+                thickness: px(0.),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let highlights = link_highlights(
+            vec![(0..4, base.clone()), (4..8, base)],
+            vec![(0..8, overlay)],
+        );
+        let runs = text_runs(8, &TextStyle::default(), &highlights);
+        assert!(runs.iter().all(|run| run.color == custom));
+        assert!(
+            runs.iter()
+                .all(|run| run.underline.unwrap().thickness == px(0.))
+        );
     }
 
     #[test]
@@ -2745,141 +2752,69 @@ mod tests {
         // | p --------|
         // | selection |
         // |-----------|
-        assert!(point_in_text_selection(
-            point(px(50.), px(40.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(point_in_text_selection(point(px(50.), px(40.)), char_width, start, end, line_height));
 
         // First line in selection, true
         // | p --------|
         // | selection |
         // |-----------|
-        assert!(point_in_text_selection(
-            point(px(50.), px(50.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(point_in_text_selection(point(px(50.), px(50.)), char_width, start, end, line_height));
         // First line, but left out of selection, false
         // p |-----------|
         //   | selection |
         //   |-----------|
-        assert!(!point_in_text_selection(
-            point(px(40.), px(50.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(!point_in_text_selection(point(px(40.), px(50.)), char_width, start, end, line_height));
         // First line but right out of selection, true
         // |-----------| p
         // | selection |
         // |-----------|
-        assert!(point_in_text_selection(
-            point(px(160.), px(50.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(point_in_text_selection(point(px(160.), px(50.)), char_width, start, end, line_height));
 
         // Middle line in selection, true
         // |-----------|
         // |     p     |
         // |-----------|
-        assert!(point_in_text_selection(
-            point(px(100.), px(70.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(point_in_text_selection(point(px(100.), px(70.)), char_width, start, end, line_height));
         // Middle line, but left out of selection, true
         //   |-----------|
         // p | selection |
         //   |-----------|
-        assert!(point_in_text_selection(
-            point(px(40.), px(70.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(point_in_text_selection(point(px(40.), px(70.)), char_width, start, end, line_height));
         // Middle line, but right out of selection, true
         // |-----------|
         // | selection | p
         // |-----------|
-        assert!(point_in_text_selection(
-            point(px(160.), px(70.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(point_in_text_selection(point(px(160.), px(70.)), char_width, start, end, line_height));
 
         // Last line in selection, true
         // |-----------|
         // | selection |
         // |------- p -|
-        assert!(point_in_text_selection(
-            point(px(100.), px(140.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(point_in_text_selection(point(px(100.), px(140.)), char_width, start, end, line_height));
         // Last line, but left out of selection, true
         //
         //   |-----------|
         //   | selection |
         // p |-----------|
-        assert!(point_in_text_selection(
-            point(px(40.), px(140.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(point_in_text_selection(point(px(40.), px(140.)), char_width, start, end, line_height));
         // Last line, but right out of selection, false
         // |-----------|
         // | selection |
         // |-----------| p
-        assert!(!point_in_text_selection(
-            point(px(160.), px(140.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(!point_in_text_selection(point(px(160.), px(140.)), char_width, start, end, line_height));
 
         // Out of vertical bounds (top), false
         //       p
         // |-----------|
         // | selection |
         // |-----------|
-        assert!(!point_in_text_selection(
-            point(px(100.), px(20.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(!point_in_text_selection(point(px(100.), px(20.)), char_width, start, end, line_height));
         // Out of vertical bounds (bottom), false
         // |-----------|
         // | selection |
         // |-----------|
         //       p
-        assert!(!point_in_text_selection(
-            point(px(100.), px(160.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(!point_in_text_selection(point(px(100.), px(160.)), char_width, start, end, line_height));
     }
 
     #[test]
@@ -2893,36 +2828,12 @@ mod tests {
         let end = point(px(150.), px(50.));
 
         // On top line, selection starts from top cursor x (150), so x=140 should be excluded.
-        assert!(!point_in_text_selection(
-            point(px(140.), px(50.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
-        assert!(point_in_text_selection(
-            point(px(150.), px(50.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(!point_in_text_selection(point(px(140.), px(50.)), char_width, start, end, line_height));
+        assert!(point_in_text_selection(point(px(150.), px(50.)), char_width, start, end, line_height));
 
         // On bottom line, selection ends at anchor x (80), so x=90 should be excluded.
-        assert!(point_in_text_selection(
-            point(px(75.), px(140.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
-        assert!(!point_in_text_selection(
-            point(px(80.), px(140.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(point_in_text_selection(point(px(75.), px(140.)), char_width, start, end, line_height));
+        assert!(!point_in_text_selection(point(px(80.), px(140.)), char_width, start, end, line_height));
     }
 
     #[test]
@@ -2932,27 +2843,9 @@ mod tests {
         let start = point(px(100.), px(55.));
         let end = point(px(60.), px(58.));
 
-        assert!(!point_in_text_selection(
-            point(px(40.), px(50.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
-        assert!(point_in_text_selection(
-            point(px(70.), px(50.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
-        assert!(!point_in_text_selection(
-            point(px(110.), px(50.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(!point_in_text_selection(point(px(40.), px(50.)), char_width, start, end, line_height));
+        assert!(point_in_text_selection(point(px(70.), px(50.)), char_width, start, end, line_height));
+        assert!(!point_in_text_selection(point(px(110.), px(50.)), char_width, start, end, line_height));
     }
 
     #[test]
@@ -2962,27 +2855,9 @@ mod tests {
         let start = point(px(60.), px(58.));
         let end = point(px(100.), px(55.));
 
-        assert!(!point_in_text_selection(
-            point(px(40.), px(50.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
-        assert!(point_in_text_selection(
-            point(px(70.), px(50.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
-        assert!(!point_in_text_selection(
-            point(px(110.), px(50.)),
-            char_width,
-            start,
-            end,
-            line_height
-        ));
+        assert!(!point_in_text_selection(point(px(40.), px(50.)), char_width, start, end, line_height));
+        assert!(point_in_text_selection(point(px(70.), px(50.)), char_width, start, end, line_height));
+        assert!(!point_in_text_selection(point(px(110.), px(50.)), char_width, start, end, line_height));
     }
 }
 

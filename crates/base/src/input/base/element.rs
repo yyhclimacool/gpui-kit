@@ -21,7 +21,11 @@ use std::{collections::BTreeSet, ops::Range, rc::Rc};
 
 use crate::{
     Scrollbar, ScrollbarPlacement,
-    input::{RopeExt as _, blink_cursor::CURSOR_WIDTH, display_map::LineLayout},
+    input::{
+        RopeExt as _,
+        blink_cursor::CURSOR_WIDTH,
+        display_map::{ConcealMap, LineLayout},
+    },
 };
 
 use super::{
@@ -42,11 +46,7 @@ fn diagnostic_highlight_style(
         crate::input::DiagnosticSeverity::Hint => colors.hint,
     };
     HighlightStyle {
-        underline: Some(UnderlineStyle {
-            color: Some(color),
-            thickness: px(1.),
-            wavy: true,
-        }),
+        underline: Some(UnderlineStyle { color: Some(color), thickness: px(1.), wavy: true }),
         ..Default::default()
     }
 }
@@ -156,8 +156,7 @@ fn compose_decorations(
     let mut visible_decorations = decorations
         .into_iter()
         .filter_map(|(range, style)| {
-            let range =
-                range.start.max(visible_byte_range.start)..range.end.min(visible_byte_range.end);
+            let range = range.start.max(visible_byte_range.start)..range.end.min(visible_byte_range.end);
             (!range.is_empty()).then_some((range, style))
         })
         .peekable();
@@ -185,9 +184,7 @@ fn compose_decoration_collections<'a>(
     for decorations in collections.into_iter().rev() {
         styles = compose_decorations(
             styles,
-            decorations
-                .iter()
-                .map(|decoration| (decoration.range.clone(), decoration.style)),
+            decorations.iter().map(|decoration| (decoration.range.clone(), decoration.style)),
             visible_byte_range.clone(),
         )
         .unwrap_or_default();
@@ -482,10 +479,7 @@ fn editor_gutter_bounds(
     paddings: Edges<Pixels>,
 ) -> Bounds<Pixels> {
     Bounds {
-        origin: point(
-            input_bounds.origin.x - paddings.left,
-            input_bounds.origin.y - paddings.top,
-        ),
+        origin: point(input_bounds.origin.x - paddings.left, input_bounds.origin.y - paddings.top),
         size: size(
             line_number_width + paddings.left,
             input_bounds.size.height + ghost_lines_height + paddings.top + paddings.bottom,
@@ -1225,9 +1219,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
             // Skip inactive cursors that are far outside the visible range. The
             // active cursor is always processed so scroll tracking keeps working.
-            if !is_active
-                && (cursor_row + 2 < visible_range.start || cursor_row > visible_range.end + 2)
-            {
+            if !is_active && (cursor_row + 2 < visible_range.start || cursor_row > visible_range.end + 2) {
                 continue;
             }
 
@@ -1285,10 +1277,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             let cursor_x = bounds.left() + cursor_pos.x + line_number_width;
             cursor_infos.push(CursorRenderInfo {
                 bounds: Bounds::new(
-                    point(
-                        cursor_x,
-                        bounds.top() + cursor_pos.y + ((line_height - cursor_height) / 2.),
-                    ),
+                    point(cursor_x, bounds.top() + cursor_pos.y + ((line_height - cursor_height) / 2.)),
                     size(CURSOR_WIDTH, cursor_height),
                 ),
                 is_active,
@@ -1731,10 +1720,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             return None;
         }
 
-        let invisible_color = state
-            .editor_style
-            .editor_invisible
-            .unwrap_or(state.editor_style.muted_foreground);
+        let invisible_color =
+            state.editor_style.editor_invisible.unwrap_or(state.editor_style.muted_foreground);
 
         let space_font_size = text_size.half();
         let tab_font_size = text_size;
@@ -1823,11 +1810,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 underline: None,
                 strikethrough: None,
             };
-            Some(
-                window
-                    .text_system()
-                    .shape_line(first_text, font_size, &[first_run], None),
-            )
+            Some(window.text_system().shape_line(first_text, font_size, &[first_run], None))
         } else {
             None
         };
@@ -1848,9 +1831,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 };
                 // Use space for empty lines so they take up height
                 let shaped_text = if text.is_empty() { " ".into() } else { text };
-                window
-                    .text_system()
-                    .shape_line(shaped_text, font_size, &[run], None)
+                window.text_system().shape_line(shaped_text, font_size, &[run], None)
             })
             .collect();
 
@@ -1967,10 +1948,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             HitboxBehavior::Normal,
         );
 
-        let mut icon_layout = FoldIconLayout {
-            line_number_hitbox,
-            icons: vec![],
-        };
+        let mut icon_layout = FoldIconLayout { line_number_hitbox, icons: vec![] };
 
         let fold_infos: Vec<FoldInfo> = {
             let state = self.state.read(cx);
@@ -1981,10 +1959,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             let mut infos = Vec::with_capacity(last_layout.visible_buffer_lines.len());
             let mut row_offset: isize = 0;
 
-            for (line, &buffer_line) in last_layout
-                .lines
-                .iter()
-                .zip(last_layout.visible_buffer_lines.iter())
+            for (line, &buffer_line) in last_layout.lines.iter().zip(last_layout.visible_buffer_lines.iter())
             {
                 if state.display_map.is_fold_candidate(buffer_line) {
                     let is_folded = state.display_map.is_folded_at(buffer_line);
@@ -2069,16 +2044,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 })
                 .into_any_element();
 
-            icon.prepaint_as_root(
-                fold_icon_bounds.origin,
-                fold_icon_bounds.size.into(),
-                window,
-                cx,
-            );
+            icon.prepaint_as_root(fold_icon_bounds.origin, fold_icon_bounds.size.into(), window, cx);
 
-            icon_layout
-                .icons
-                .push((info.display_row, info.is_folded, icon));
+            icon_layout.icons.push((info.display_row, info.is_folded, icon));
         }
 
         icon_layout
@@ -2261,6 +2229,243 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             }
 
             icon.paint(window, cx);
+        }
+    }
+
+    /// Dashed underlines from the markup, split per wrapped row like a selection.
+    fn paint_dashed_underlines(
+        &self,
+        last_layout: &LastLayout,
+        origin: Point<Pixels>,
+        scroll_x: Pixels,
+        current_row: Option<usize>,
+        ghost_lines_height: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let state = self.state.read(cx);
+        if state.markup.dashed.is_empty() {
+            return;
+        }
+        let line_height = last_layout.line_height;
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let run = TextRun {
+            len: 1,
+            font: style.font(),
+            color: style.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let probe = window.text_system().shape_line(" ".into(), font_size, &[run], None);
+        let baseline = (line_height - probe.ascent - probe.descent) / 2. + probe.ascent;
+        let left = origin.x + last_layout.line_number_width + scroll_x;
+        let mut row_offset: isize = 0;
+        let mut ghost_offset = px(0.);
+        for ((prev, line), &row) in last_layout
+            .visible_line_byte_offsets
+            .iter()
+            .zip(last_layout.lines.iter())
+            .zip(last_layout.visible_buffer_lines.iter())
+        {
+            let line_top = last_layout.local_row_y(row_offset) + ghost_offset;
+            let (line_start, line_end) = (state.text.line_start_offset(row), state.text.line_end_offset(row));
+            for (range, color) in &state.markup.dashed {
+                let (start, end) = (range.start.max(line_start), range.end.min(line_end));
+                if start >= end {
+                    continue;
+                }
+                // (row y, x0, x1) of the drawn characters, merged per visual row
+                let mut segments: Vec<(Pixels, Pixels, Pixels)> = Vec::new();
+                let mut at = start;
+                for ch in state.text.slice(start..end).chars() {
+                    let next = at + ch.len_utf8();
+                    if !state.markup.conceals(at)
+                        && let (Some(p0), Some(p1)) = (
+                            line.position_for_index(at - prev, last_layout, false),
+                            line.position_for_index(next - prev, last_layout, true),
+                        )
+                        && p0.y == p1.y
+                    {
+                        match segments.last_mut() {
+                            Some(seg) if seg.0 == p0.y => seg.2 = p1.x,
+                            _ => segments.push((p0.y, p0.x, p1.x)),
+                        }
+                    }
+                    at = next;
+                }
+                for (y, x0, x1) in segments {
+                    let y = origin.y + line_top + y + baseline + px(2.);
+                    let mut x = x0;
+                    while x < x1 {
+                        let width = px(2.).min(x1 - x);
+                        window.paint_quad(fill(Bounds::new(point(left + x, y), size(width, px(1.))), *color));
+                        x += px(4.);
+                    }
+                }
+            }
+            row_offset += line.wrapped_lines.len() as isize;
+            if Some(row) == current_row {
+                ghost_offset += ghost_lines_height;
+            }
+        }
+    }
+
+    /// Shape `segment`, dropping concealed bytes and overlaying markup styles.
+    /// `None` when this slice is shown unchanged.
+    fn conceal_segment(
+        segment: &str,
+        abs_start: usize,
+        base_runs: &[TextRun],
+        markup: &super::state::Markup,
+        font_size: Pixels,
+        window: &mut Window,
+    ) -> Option<(ShapedLine, Vec<TextRun>, Option<ConcealMap>)> {
+        let abs_end = abs_start + segment.len();
+        let hits = |range: &Range<usize>| range.start < abs_end && range.end > abs_start;
+        if !markup.conceal.iter().any(hits)
+            && !markup.styles.iter().any(|(range, _)| hits(range))
+            && !markup.fonts.iter().any(|(range, _)| hits(range))
+        {
+            return None;
+        }
+
+        let mut display = String::with_capacity(segment.len());
+        let mut to_display = vec![0; segment.len() + 1];
+        let mut i = 0;
+        while i < segment.len() {
+            let ch = segment[i..].chars().next().unwrap_or('\u{FFFD}');
+            let n = ch.len_utf8().min(segment.len() - i);
+            let abs = abs_start + i;
+            let hidden = markup.conceal.iter().any(|range| abs >= range.start && abs < range.end);
+            let at = display.len();
+            for b in 0..n {
+                to_display[i + b] = at;
+            }
+            if !hidden {
+                display.push(ch);
+            }
+            i += n;
+        }
+        to_display[segment.len()] = display.len();
+
+        let mut to_buffer = vec![segment.len(); display.len() + 1];
+        to_buffer[0] = 0;
+        i = 0;
+        while i < segment.len() {
+            let ch = segment[i..].chars().next().unwrap_or('\u{FFFD}');
+            let n = ch.len_utf8().min(segment.len() - i);
+            let abs = abs_start + i;
+            let hidden = markup.conceal.iter().any(|range| abs >= range.start && abs < range.end);
+            if !hidden {
+                let at = to_display[i];
+                for b in 0..n {
+                    to_buffer[at + b] = i;
+                }
+                to_buffer[at + n] = i + n;
+            }
+            i += n;
+        }
+
+        let mut runs: Vec<TextRun> = Vec::new();
+        let mut cursor = 0;
+        while cursor < display.len() {
+            let buf = to_buffer.get(cursor).copied().unwrap_or(0);
+            let ch = display[cursor..].chars().next().unwrap_or('\u{FFFD}');
+            let n = ch.len_utf8();
+            let mut run = Self::run_at(base_runs, buf).unwrap_or_else(|| TextRun {
+                len: n,
+                font: window.text_style().font(),
+                color: gpui::black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+            run.len = n;
+            let abs = abs_start + buf;
+            for (range, style) in &markup.styles {
+                if abs >= range.start && abs < range.end {
+                    Self::apply_highlight(&mut run, style);
+                }
+            }
+            for (range, family) in &markup.fonts {
+                if abs >= range.start && abs < range.end {
+                    run.font.family = family.clone();
+                }
+            }
+            if let Some(last) = runs.last_mut()
+                && last.font == run.font
+                && last.color == run.color
+                && last.background_color == run.background_color
+                && last.underline == run.underline
+                && last.strikethrough == run.strikethrough
+            {
+                last.len += n;
+            } else {
+                runs.push(run);
+            }
+            cursor += n;
+        }
+
+        let hard_break =
+            markup.hard_breaks.iter().find(|range| range.start >= abs_start && range.end == abs_end);
+        if display.is_empty() {
+            if let Some(range) = hard_break {
+                // An empty visual row still has its own editable source position,
+                // immediately before its newline (not after a concealed prefix).
+                to_buffer[0] = range.start - abs_start;
+            }
+        }
+        let map = (display.len() != segment.len())
+            .then(|| ConcealMap::new(to_display, to_buffer).with_hard_break(hard_break.is_some()));
+        let text: SharedString = display.into();
+        let shaped_runs = if text.is_empty() {
+            vec![TextRun {
+                len: 0,
+                font: window.text_style().font(),
+                color: gpui::black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        } else {
+            runs
+        };
+        let shaped = window.text_system().shape_line(text, font_size, &shaped_runs, None);
+        Some((shaped, shaped_runs, map))
+    }
+
+    fn run_at(runs: &[TextRun], index: usize) -> Option<TextRun> {
+        let mut cursor = 0;
+        for run in runs {
+            let end = cursor + run.len;
+            if index < end {
+                return Some(run.clone());
+            }
+            cursor = end;
+        }
+        runs.last().cloned()
+    }
+
+    fn apply_highlight(run: &mut TextRun, style: &gpui::HighlightStyle) {
+        if let Some(color) = style.color {
+            run.color = color;
+        }
+        if let Some(weight) = style.font_weight {
+            run.font.weight = weight;
+        }
+        if let Some(font_style) = style.font_style {
+            run.font.style = font_style;
+        }
+        if style.background_color.is_some() {
+            run.background_color = style.background_color;
+        }
+        if style.underline.is_some() {
+            run.underline = style.underline;
+        }
+        if style.strikethrough.is_some() {
+            run.strikethrough = style.strikethrough;
         }
     }
 
@@ -2913,12 +3118,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             let mut line_has_background = false;
 
             for (line, line_runs) in placeholder_line_runs(&placeholder_text, runs) {
-                let shaped_line = window.text_system().shape_line(
-                    line.to_string().into(),
-                    font_size,
-                    &line_runs,
-                    None,
-                );
+                let shaped_line =
+                    window.text_system().shape_line(line.to_string().into(), font_size, &line_runs, None);
                 line_has_background |= has_background(&line_runs);
                 placeholder_lines.push(shaped_line);
             }
@@ -2942,15 +3143,18 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
         for (vi, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
             let line_text: String = display_text.slice_line(buffer_line).into();
-            let line_item = state
-                .display_map
-                .line(buffer_line)
-                .expect("line should exists in wrapper");
+            let line_item = state.display_map.line(buffer_line).expect("line should exists in wrapper");
 
             debug_assert_eq!(line_item.len(), line_text.len());
 
             let mut wrapped_lines: SmallVec<[InputLine; 1]> = SmallVec::with_capacity(1);
             let mut line_has_background = false;
+            let mut conceal_maps: Vec<Option<ConcealMap>> = Vec::new();
+            let line_abs = if state.masked {
+                0
+            } else {
+                last_layout.visible_line_byte_offsets.get(vi).copied().unwrap_or(0)
+            };
             // One logical line can wrap into far more rows than the viewport shows. Rows away
             // from it keep their length unshaped, so offsets and row positions stay exact. The
             // first row is always shaped: continuation rows are indented by its glyphs.
@@ -2965,6 +3169,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         .is_none_or(|first| shaped_display_rows.contains(&(first + row)));
                 if !near_viewport {
                     wrapped_lines.push(InputLine::unshaped(range.len()));
+                    conceal_maps.push(None);
                     continue;
                 }
                 let line_runs = run_index.runs_for_range(run_offset, range);
@@ -2978,7 +3183,25 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     )
                 };
 
-                let sub_line: SharedString = line_text[range.clone()].to_string().into();
+                let segment = &line_text[range.clone()];
+                if !state.masked
+                    && let Some((mut shaped, shaped_runs, map)) = Self::conceal_segment(
+                        segment,
+                        line_abs + range.start,
+                        &line_runs,
+                        &state.markup,
+                        font_size,
+                        window,
+                    )
+                {
+                    expand_tabs(&mut shaped, tab_stop);
+                    line_has_background |= has_background(&shaped_runs);
+                    wrapped_lines.push(InputLine::from(shaped));
+                    conceal_maps.push(map);
+                    continue;
+                }
+
+                let sub_line: SharedString = segment.to_string().into();
                 let line_runs =
                     align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
                 let mut shaped_line = window
@@ -2988,6 +3211,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
                 line_has_background |= has_background(&line_runs);
                 wrapped_lines.push(InputLine::from(shaped_line));
+                conceal_maps.push(None);
             }
 
             // Use the first visual line's indentation width for continuation lines.
@@ -2997,16 +3221,50 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     .nth(line_item.indent as usize)
                     .map(|(ix, _)| ix)
                     .unwrap_or(line_text.len());
-                wrapped_lines[0].x_for_index(indent_byte_len)
+                let display = conceal_maps
+                    .first()
+                    .and_then(|map| map.as_ref())
+                    .map(|map| map.to_display(indent_byte_len))
+                    .unwrap_or(indent_byte_len);
+                wrapped_lines[0].x_for_index(display)
             } else {
                 px(0.)
             };
 
+            let mut wrap_indents = Vec::new();
+            if !line_item.indent_segments.is_empty() {
+                wrap_indents.resize(wrapped_lines.len(), px(0.));
+                for (group, &(first, indent)) in line_item.indent_segments.iter().enumerate() {
+                    if indent == 0 {
+                        continue;
+                    }
+                    let start = line_item.wrapped_lines[first].start;
+                    let indent_bytes = line_text[start..]
+                        .char_indices()
+                        .nth(indent as usize)
+                        .map(|(ix, _)| ix)
+                        .unwrap_or(line_text.len() - start);
+                    let display = conceal_maps[first]
+                        .as_ref()
+                        .map(|map| map.to_display(indent_bytes))
+                        .unwrap_or(indent_bytes);
+                    let width = wrapped_lines[first].x_for_index(display);
+                    let end = line_item
+                        .indent_segments
+                        .get(group + 1)
+                        .map(|&(row, _)| row)
+                        .unwrap_or(wrapped_lines.len());
+                    wrap_indents[first + 1..end].fill(width);
+                }
+            }
+
             let line_layout = LineLayout::new()
                 .inline_lines(wrapped_lines)
                 .wrap_indent(wrap_indent)
+                .with_wrap_indents(wrap_indents)
                 .with_background(line_has_background)
-                .with_whitespaces(whitespace_indicators.clone());
+                .with_whitespaces(whitespace_indicators.clone())
+                .with_conceal(conceal_maps);
             lines.push(line_layout);
 
             // +1 for the `\n`
@@ -3029,11 +3287,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         let is_multi_line = state.is_multi_line();
 
         let (mut highlighter, diagnostics) = match &state.mode {
-            LayoutMode::CodeEditor {
-                highlighter,
-                diagnostics,
-                ..
-            } => (highlighter.borrow_mut(), diagnostics),
+            LayoutMode::CodeEditor { highlighter, diagnostics, .. } => {
+                (highlighter.borrow_mut(), diagnostics)
+            }
             _ => {
                 return (!state.masked)
                     .then(|| {
@@ -3066,27 +3322,23 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
         // Helper to flush a contiguous range of lines. These ranges are disjoint,
         // so appending avoids repeatedly cloning and recombining prior styles.
-        let mut flush_range =
-            |start_line: usize, end_line: usize, skip: bool, styles: &mut Vec<_>| {
-                let byte_start = text.line_start_offset(start_line);
-                let byte_end = if is_multi_line {
-                    // +1 for `\n`
-                    text.line_start_offset(end_line + 1)
-                } else {
-                    text.line_end_offset(end_line)
-                };
-                let range_styles = if skip {
-                    vec![(byte_start..byte_end, HighlightStyle::default())]
-                } else {
-                    highlighter.styles(
-                        &(byte_start..byte_end),
-                        state.editor_style.highlight_styles.as_ref(),
-                    )
-                };
-
-                group_ranges.push(byte_start..byte_end);
-                styles.extend(range_styles);
+        let mut flush_range = |start_line: usize, end_line: usize, skip: bool, styles: &mut Vec<_>| {
+            let byte_start = text.line_start_offset(start_line);
+            let byte_end = if is_multi_line {
+                // +1 for `\n`
+                text.line_start_offset(end_line + 1)
+            } else {
+                text.line_end_offset(end_line)
             };
+            let range_styles = if skip {
+                vec![(byte_start..byte_end, HighlightStyle::default())]
+            } else {
+                highlighter.styles(&(byte_start..byte_end), state.editor_style.highlight_styles.as_ref())
+            };
+
+            group_ranges.push(byte_start..byte_end);
+            styles.extend(range_styles);
+        };
 
         // Group contiguous visible lines into ranges and call styles() once per range
         let mut visible_iter = visible_buffer_lines.iter().peekable();
@@ -3108,11 +3360,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             range_start.get_or_insert(line);
 
             // Check if next line is contiguous, if so keep accumulating
-            if visible_iter
-                .peek()
-                .map(|&&next| next == line + 1)
-                .unwrap_or(false)
-            {
+            if visible_iter.peek().map(|&&next| next == line + 1).unwrap_or(false) {
                 continue;
             }
 
@@ -3240,10 +3488,7 @@ fn snap_caret_to_device_pixels(bounds: Bounds<Pixels>, scale_factor: f32) -> Bou
 
 /// A debug function to print points as SVG path.
 #[allow(unused)]
-fn print_points_as_svg_path(
-    line_corners: &Vec<gpui::Corners<Pixels>>,
-    points: &Vec<Point<Pixels>>,
-) {
+fn print_points_as_svg_path(line_corners: &Vec<gpui::Corners<Pixels>>, points: &Vec<Point<Pixels>>) {
     for corners in line_corners {
         println!(
             "tl: ({}, {}), tr: ({}, {}), bl: ({}, {}), br: ({}, {})",
@@ -3259,11 +3504,7 @@ fn print_points_as_svg_path(
     }
 
     if points.len() > 0 {
-        println!(
-            "M{},{}",
-            points[0].x.as_f32() as i32,
-            points[0].y.as_f32() as i32
-        );
+        println!("M{},{}", points[0].x.as_f32() as i32, points[0].y.as_f32() as i32);
         for p in points.iter().skip(1) {
             println!("L{},{}", p.x.as_f32() as i32, p.y.as_f32() as i32);
         }
@@ -3456,15 +3697,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         let dim = |color: Hsla| if disabled { color.opacity(0.5) } else { color };
         let fg = dim(text_style.color);
         let (display_text, text_color) = if is_empty {
-            (
-                &Rope::from(placeholder.as_str()),
-                dim(state.editor_style.muted_foreground),
-            )
+            (&Rope::from(placeholder.as_str()), dim(state.editor_style.muted_foreground))
         } else if state.masked {
-            (
-                &Rope::from(MASK_CHAR.to_string().repeat(text.chars().count())),
-                fg,
-            )
+            (&Rope::from(MASK_CHAR.to_string().repeat(text.chars().count())), fg)
         } else {
             (&text, fg)
         };
@@ -3494,17 +3729,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         };
 
         let wrapping_indent = state.wrapping_indent;
-        let wrap_width_changed = state
-            .last_layout
-            .as_ref()
-            .map(|l| l.wrap_width != wrap_width)
-            .unwrap_or(true);
+        let wrap_width_changed =
+            state.last_layout.as_ref().map(|l| l.wrap_width != wrap_width).unwrap_or(true);
 
-        let wrapping_indent_changed = state
-            .last_layout
-            .as_ref()
-            .map(|l| l.wrapping_indent != wrapping_indent)
-            .unwrap_or(true);
+        let wrapping_indent_changed =
+            state.last_layout.as_ref().map(|l| l.wrapping_indent != wrapping_indent).unwrap_or(true);
 
         if wrap_width_changed || wrapping_indent_changed {
             self.state.update(cx, |state, cx| {
@@ -3538,9 +3767,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             resolved_scroll_y_f64,
         );
         let visible_start_offset = state.text.line_start_offset(visible_range.start);
-        let visible_end_offset = state
-            .text
-            .line_end_offset(visible_range.end.saturating_sub(1));
+        let visible_end_offset = state.text.line_end_offset(visible_range.end.saturating_sub(1));
 
         let highlight_styles = self.highlight_lines(
             &visible_buffer_lines,
@@ -3551,26 +3778,19 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 
         let state = self.state.read(cx);
 
-        let visible_line_byte_offsets: Vec<usize> = visible_buffer_lines
-            .iter()
-            .map(|&bl| state.text.line_start_offset(bl))
-            .collect();
+        let visible_line_byte_offsets: Vec<usize> =
+            visible_buffer_lines.iter().map(|&bl| state.text.line_start_offset(bl)).collect();
 
         // For password input (masked: true), convert byte offsets to masked display byte offsets so that
         // layout_match_range and position_for_index work in the correct coordinate space.
         let (visible_line_byte_offsets, visible_range_offset) = if state.masked {
-            let offsets = visible_line_byte_offsets
-                .iter()
-                .map(|&o| masked_display_offset(&text, o))
-                .collect();
+            let offsets =
+                visible_line_byte_offsets.iter().map(|&o| masked_display_offset(&text, o)).collect();
             let range_offset = masked_display_offset(&text, visible_start_offset)
                 ..masked_display_offset(&text, visible_end_offset);
             (offsets, range_offset)
         } else {
-            (
-                visible_line_byte_offsets,
-                visible_start_offset..visible_end_offset,
-            )
+            (visible_line_byte_offsets, visible_start_offset..visible_end_offset)
         };
 
         let mut last_layout = LastLayout {
@@ -3605,11 +3825,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             font: style.font(),
             color: text_color,
             background_color: None,
-            underline: Some(UnderlineStyle {
-                thickness: px(1.),
-                color: Some(text_color),
-                wavy: false,
-            }),
+            underline: Some(UnderlineStyle { thickness: px(1.), color: Some(text_color), wavy: false }),
             strikethrough: None,
         };
 
@@ -3637,18 +3853,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             }
             runs
         } else {
-            split_run_for_ime_underline(
-                run,
-                0..display_text.len(),
-                ime_marked_range,
-                marked_run.underline,
-            )
-            .into_vec()
+            split_run_for_ime_underline(run, 0..display_text.len(), ime_marked_range, marked_run.underline)
+                .into_vec()
         };
 
-        let document_colors = state
-            .extras
-            .document_color_swatches(&text, &last_layout.visible_range);
+        let document_colors = state.extras.document_color_swatches(&text, &last_layout.visible_range);
 
         // Create shaped lines for whitespace indicators before layout
         let whitespace_indicators =
@@ -3678,6 +3887,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             } else {
                 line.start_align()
             };
+        }
+        if state.justify {
+            for line in &mut lines {
+                line.justify(last_layout.content_width);
+            }
         }
 
         let mut longest_line_width = wrap_width.unwrap_or(px(0.));
@@ -3753,13 +3967,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         }
         last_layout.lines = Rc::new(lines);
 
-        let (ghost_first_line, ghost_lines) = Self::layout_inline_completion(
-            state,
-            &last_layout.visible_range,
-            text_size,
-            window,
-            cx,
-        );
+        let (ghost_first_line, ghost_lines) =
+            Self::layout_inline_completion(state, &last_layout.visible_range, text_size, window, cx);
         let ghost_line_count = ghost_lines.len();
         let ghost_lines_height = ghost_line_count as f32 * line_height;
 
@@ -3799,8 +4008,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         );
 
         // TODO: should be add some gap to right, to convenient to focus on boundary position
-        if last_layout.text_align == TextAlign::Right || last_layout.text_align == TextAlign::Center
-        {
+        if last_layout.text_align == TextAlign::Right || last_layout.text_align == TextAlign::Center {
             scroll_size.width = longest_line_width + line_number_width;
         }
 
@@ -3872,10 +4080,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             })
         };
         // Completion/code-action menus position at the active caret.
-        last_layout.cursor_bounds = cursor_infos
-            .iter()
-            .find(|info| info.is_active)
-            .map(|info| info.bounds);
+        last_layout.cursor_bounds = cursor_infos.iter().find(|info| info.is_active).map(|info| info.bounds);
 
         // Stash the fresh caret geometry for caret-anchored popups. Their
         // deferred prepaint runs after this prepaint but before paint, so
@@ -3921,10 +4126,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             current_line_style.color = state.editor_style.foreground;
 
             // build line numbers
-            for (line, &buffer_line) in last_layout
-                .lines
-                .iter()
-                .zip(last_layout.visible_buffer_lines.iter())
+            for (line, &buffer_line) in last_layout.lines.iter().zip(last_layout.visible_buffer_lines.iter())
             {
                 let is_active = active_row == Some(buffer_line);
                 let number_style = if is_active {
@@ -4204,10 +4406,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 // Paint the current line background
                 if is_active {
                     if let Some(bg_color) = active_line_color {
-                        window.paint_quad(fill(
-                            Bounds::new(p, size(bounds.size.width, height)),
-                            bg_color,
-                        ));
+                        window.paint_quad(fill(Bounds::new(p, size(bounds.size.width, height)), bg_color));
                     }
                 }
                 row_offset += *rows as isize;
@@ -4218,9 +4417,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         let scroll_offset = if text_align == TextAlign::Right {
             (prepaint.scroll_size.width - prepaint.bounds.size.width).max(px(0.))
         } else if text_align == TextAlign::Center {
-            (prepaint.scroll_size.width - prepaint.bounds.size.width)
-                .half()
-                .max(px(0.))
+            (prepaint.scroll_size.width - prepaint.bounds.size.width).half().max(px(0.))
         } else {
             px(0.)
         };
@@ -4298,7 +4495,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 }
 
                 for path in prepaint.selection_paths.drain(..) {
-                    window.paint_path(path, editor_style.selection);
+                    // Keep Aero's opaque selection instead of the low-opacity theme default.
+                    window.paint_path(path, Hsla::from(gpui::rgb(0xa855f7)).alpha(1.));
                 }
 
                 // Paint hover highlight
@@ -4382,6 +4580,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     ghost_offset += line_height * (ghost_lines.len() as f32);
                 }
             }
+
+            self.paint_dashed_underlines(
+                &prepaint.last_layout,
+                origin,
+                scroll_offset,
+                prepaint.current_row,
+                prepaint.ghost_lines_height,
+                window,
+                cx,
+            );
 
             for element in &mut prepaint.token_elements {
                 element.paint(window, cx);
@@ -4520,19 +4728,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 }
 
 /// Split placeholder text into display lines and trim runs to each line.
-fn placeholder_line_runs<'a>(
-    display_text: &'a str,
-    runs: &[TextRun],
-) -> Vec<(&'a str, Vec<TextRun>)> {
+fn placeholder_line_runs<'a>(display_text: &'a str, runs: &[TextRun]) -> Vec<(&'a str, Vec<TextRun>)> {
     let mut result = Vec::new();
     let mut line_offset = 0;
 
     for line in display_text.split('\n') {
         let line_runs = runs_for_range(runs, line_offset, &(0..line.len()));
-        debug_assert_eq!(
-            line_runs.iter().map(|run| run.len).sum::<usize>(),
-            line.len()
-        );
+        debug_assert_eq!(line_runs.iter().map(|run| run.len).sum::<usize>(), line.len());
         result.push((line, line_runs));
         // Advance in the whole-placeholder coordinate space, including the separator.
         line_offset += line.len() + 1;
@@ -4544,11 +4746,7 @@ fn placeholder_line_runs<'a>(
 /// Get the runs for the given range.
 ///
 /// The range is the byte range of the wrapped line.
-pub(super) fn runs_for_range(
-    runs: &[TextRun],
-    line_offset: usize,
-    range: &Range<usize>,
-) -> Vec<TextRun> {
+pub(super) fn runs_for_range(runs: &[TextRun], line_offset: usize, range: &Range<usize>) -> Vec<TextRun> {
     let mut result = vec![];
     let range = (line_offset + range.start)..(line_offset + range.end);
     let mut cursor = 0;
@@ -4673,10 +4871,7 @@ pub(super) fn align_runs_to_char_boundaries(text: &str, runs: &[TextRun]) -> Opt
             end += 1;
         }
         if end > cursor {
-            result.push(TextRun {
-                len: end - cursor,
-                ..run.clone()
-            });
+            result.push(TextRun { len: end - cursor, ..run.clone() });
             cursor = end;
         }
     }
@@ -4705,19 +4900,9 @@ fn split_run_for_ime_underline(
     }
 
     [
-        TextRun {
-            len: intersection_start - run_range.start,
-            ..run.clone()
-        },
-        TextRun {
-            len: intersection_end - intersection_start,
-            underline: marked_underline,
-            ..run.clone()
-        },
-        TextRun {
-            len: run_range.end - intersection_end,
-            ..run
-        },
+        TextRun { len: intersection_start - run_range.start, ..run.clone() },
+        TextRun { len: intersection_end - intersection_start, underline: marked_underline, ..run.clone() },
+        TextRun { len: run_range.end - intersection_end, ..run },
     ]
     .into_iter()
     .filter(|run| run.len > 0)
@@ -4750,28 +4935,17 @@ fn split_runs_by_bg_segments(
             // Overlap exists
             if run_start < bg_range.start {
                 // Add the part before the background range
-                result.push(TextRun {
-                    len: bg_range.start - run_start,
-                    ..run.clone()
-                });
+                result.push(TextRun { len: bg_range.start - run_start, ..run.clone() });
             }
 
             // Add the overlapping part with background color
             let overlap_start = run_start.max(bg_range.start);
             let overlap_end = run_end.min(bg_range.end);
-            let text_color = if bg_color.l >= 0.5 {
-                gpui::black()
-            } else {
-                gpui::white()
-            };
+            let text_color = if bg_color.l >= 0.5 { gpui::black() } else { gpui::white() };
 
             let run_len = overlap_end.saturating_sub(overlap_start);
             if run_len > 0 {
-                result.push(TextRun {
-                    len: run_len,
-                    color: text_color,
-                    ..run.clone()
-                });
+                result.push(TextRun { len: run_len, color: text_color, ..run.clone() });
 
                 cursor = bg_range.end;
                 run_start = cursor;
@@ -4780,10 +4954,7 @@ fn split_runs_by_bg_segments(
 
         if run_end > cursor {
             // Add the part after the background range
-            result.push(TextRun {
-                len: run_end - cursor,
-                ..run.clone()
-            });
+            result.push(TextRun { len: run_end - cursor, ..run.clone() });
         }
 
         cursor = run_end;
@@ -7339,17 +7510,11 @@ mod tests {
 
     #[test]
     fn test_plain_text_decorations_include_unstyled_gaps() {
-        let decoration = HighlightStyle {
-            background_color: Some(gpui::red()),
-            ..Default::default()
-        };
+        let decoration = HighlightStyle { background_color: Some(gpui::red()), ..Default::default() };
         let styles = compose_decorations(Vec::new(), [(2..5, decoration)], 0..10).unwrap();
 
         assert_eq!(
-            styles
-                .iter()
-                .map(|(range, _)| range.clone())
-                .collect::<Vec<_>>(),
+            styles.iter().map(|(range, _)| range.clone()).collect::<Vec<_>>(),
             vec![0..2, 2..5, 5..10]
         );
         assert_eq!(styles[0].1, HighlightStyle::default());
@@ -7361,21 +7526,14 @@ mod tests {
     fn test_first_decoration_collection_has_precedence() {
         let first = [TextDecoration::new(
             0..4,
-            HighlightStyle {
-                background_color: Some(gpui::red()),
-                ..Default::default()
-            },
+            HighlightStyle { background_color: Some(gpui::red()), ..Default::default() },
         )];
         let second = [TextDecoration::new(
             0..4,
-            HighlightStyle {
-                background_color: Some(gpui::blue()),
-                ..Default::default()
-            },
+            HighlightStyle { background_color: Some(gpui::blue()), ..Default::default() },
         )];
 
-        let styles =
-            compose_decoration_collections(Vec::new(), [&first[..], &second[..]], 0..4).unwrap();
+        let styles = compose_decoration_collections(Vec::new(), [&first[..], &second[..]], 0..4).unwrap();
 
         assert_eq!(styles.len(), 1);
         assert_eq!(styles[0].1.background_color, Some(gpui::red()));
@@ -7383,13 +7541,7 @@ mod tests {
 
     #[test]
     fn test_decorations_override_syntax_highlights() {
-        let syntax = vec![(
-            0..8,
-            HighlightStyle {
-                color: Some(gpui::blue()),
-                ..Default::default()
-            },
-        )];
+        let syntax = vec![(0..8, HighlightStyle { color: Some(gpui::blue()), ..Default::default() })];
         let decoration = HighlightStyle {
             color: Some(gpui::red()),
             font_style: Some(gpui::FontStyle::Italic),
@@ -7481,12 +7633,7 @@ mod tests {
     #[test]
     fn test_editor_scrollbar_layout_uses_current_scroll_size() {
         let input_bounds = Bounds::new(point(px(10.), px(20.)), size(px(300.), px(80.)));
-        let paddings = Edges {
-            top: px(2.),
-            right: px(3.),
-            bottom: px(5.),
-            left: px(7.),
-        };
+        let paddings = Edges { top: px(2.), right: px(3.), bottom: px(5.), left: px(7.) };
 
         let layout = EditorScrollbarLayout::new(
             input_bounds,
@@ -7566,12 +7713,7 @@ mod tests {
                 input_bounds,
                 px(48.),
                 px(16.),
-                Edges {
-                    top: px(2.),
-                    right: px(3.),
-                    bottom: px(5.),
-                    left: px(7.),
-                },
+                Edges { top: px(2.), right: px(3.), bottom: px(5.), left: px(7.) },
             ),
             Bounds::new(point(px(3.), px(18.)), size(px(55.), px(103.)))
         );
@@ -7611,25 +7753,13 @@ mod tests {
         // use hello this-is-test
         let runs = vec![
             // use
-            TextRun {
-                len: 3,
-                ..run.clone()
-            },
+            TextRun { len: 3, ..run.clone() },
             // \s
-            TextRun {
-                len: 1,
-                ..run.clone()
-            },
+            TextRun { len: 1, ..run.clone() },
             // hello
-            TextRun {
-                len: 5,
-                ..run.clone()
-            },
+            TextRun { len: 5, ..run.clone() },
             // \s
-            TextRun {
-                len: 1,
-                ..run.clone()
-            },
+            TextRun { len: 1, ..run.clone() },
             // this-is-test
             TextRun { len: 12, ..run },
         ];
@@ -7685,11 +7815,7 @@ mod tests {
 
     #[test]
     fn test_split_runs_preserve_ime_underline_across_highlight_boundaries() {
-        let underline = UnderlineStyle {
-            thickness: px(1.),
-            color: Some(gpui::black()),
-            wavy: false,
-        };
+        let underline = UnderlineStyle { thickness: px(1.), color: Some(gpui::black()), wavy: false };
 
         let runs = [0..4, 4..10]
             .into_iter()
@@ -7704,59 +7830,34 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(
-            runs.iter()
-                .map(|run| (run.len, run.underline.is_some()))
-                .collect::<Vec<_>>(),
+            runs.iter().map(|run| (run.len, run.underline.is_some())).collect::<Vec<_>>(),
             vec![(2, false), (2, true), (3, true), (3, false)]
         );
     }
 
     #[test]
     fn test_split_run_applies_ime_underline_without_highlighting() {
-        let underline = UnderlineStyle {
-            thickness: px(1.),
-            color: Some(gpui::black()),
-            wavy: false,
-        };
+        let underline = UnderlineStyle { thickness: px(1.), color: Some(gpui::black()), wavy: false };
 
-        let runs = split_run_for_ime_underline(
-            TextStyle::default().to_run(10),
-            0..10,
-            Some(2..7),
-            Some(underline),
-        );
+        let runs =
+            split_run_for_ime_underline(TextStyle::default().to_run(10), 0..10, Some(2..7), Some(underline));
 
         assert_eq!(
-            runs.iter()
-                .map(|run| (run.len, run.underline.is_some()))
-                .collect::<Vec<_>>(),
+            runs.iter().map(|run| (run.len, run.underline.is_some())).collect::<Vec<_>>(),
             vec![(2, false), (5, true), (3, false)]
         );
-        assert!(
-            split_run_for_ime_underline(TextStyle::default().to_run(0), 0..0, None, None)
-                .is_empty()
-        );
+        assert!(split_run_for_ime_underline(TextStyle::default().to_run(0), 0..0, None, None).is_empty());
     }
 
     #[test]
     fn test_masked_ime_underline_splits_on_mask_char_boundaries() {
-        let underline = UnderlineStyle {
-            thickness: px(1.),
-            color: Some(gpui::black()),
-            wavy: false,
-        };
+        let underline = UnderlineStyle { thickness: px(1.), color: Some(gpui::black()), wavy: false };
         let text = Rope::from("abcdef");
         let mask_len = MASK_CHAR.len_utf8();
 
-        assert_eq!(
-            ime_marked_display_range(&text, Some(4..6), false),
-            Some(4..6)
-        );
+        assert_eq!(ime_marked_display_range(&text, Some(4..6), false), Some(4..6));
         assert_eq!(ime_marked_display_range(&text, None, true), None);
-        assert_eq!(
-            ime_marked_display_range(&text, Some(4..6), true),
-            Some(4 * mask_len..6 * mask_len)
-        );
+        assert_eq!(ime_marked_display_range(&text, Some(4..6), true), Some(4 * mask_len..6 * mask_len));
 
         let display_text = MASK_CHAR.to_string().repeat(text.chars().count());
         let runs = split_run_for_ime_underline(
@@ -7786,23 +7887,14 @@ mod tests {
         };
 
         let runs = vec![
-            TextRun {
-                len: 2,
-                ..run.clone()
-            },
-            TextRun {
-                len: 2,
-                ..run.clone()
-            },
+            TextRun { len: 2, ..run.clone() },
+            TextRun { len: 2, ..run.clone() },
             TextRun { len: 1, ..run },
         ];
 
         let placeholder_runs = placeholder_line_runs("ab\n\nc", &runs);
 
-        let lines = placeholder_runs
-            .iter()
-            .map(|(line, _)| *line)
-            .collect::<Vec<_>>();
+        let lines = placeholder_runs.iter().map(|(line, _)| *line).collect::<Vec<_>>();
         assert_eq!(lines, vec!["ab", "", "c"]);
 
         let run_lengths = placeholder_runs
@@ -7822,11 +7914,8 @@ mod tests {
             underline: None,
             strikethrough: None,
         };
-        let runs = |lens: &[usize]| {
-            lens.iter()
-                .map(|&len| TextRun { len, ..run.clone() })
-                .collect::<Vec<_>>()
-        };
+        let runs =
+            |lens: &[usize]| lens.iter().map(|&len| TextRun { len, ..run.clone() }).collect::<Vec<_>>();
         let lens = |runs: &[TextRun]| runs.iter().map(|run| run.len).collect::<Vec<_>>();
 
         // "你好，世界" is 15 bytes; boundaries at 0, 3, 6, 9, 12, 15.
@@ -7861,32 +7950,20 @@ mod tests {
         // styles that span a range edge.
         let clipped = clip_styles_to_ranges(styles.clone(), &[2..6, 14..18]);
         assert_eq!(
-            clipped
-                .iter()
-                .map(|(range, _)| range.clone())
-                .collect::<Vec<_>>(),
+            clipped.iter().map(|(range, _)| range.clone()).collect::<Vec<_>>(),
             vec![2..4, 4..6, 14..18]
         );
 
         // Styles fully inside the ranges are unchanged.
         let clipped = clip_styles_to_ranges(styles.clone(), &[0..20]);
         assert_eq!(
-            clipped
-                .iter()
-                .map(|(range, _)| range.clone())
-                .collect::<Vec<_>>(),
+            clipped.iter().map(|(range, _)| range.clone()).collect::<Vec<_>>(),
             vec![0..4, 4..10, 12..20]
         );
 
         // A single style spanning several ranges splits into one piece per range.
         let clipped = clip_styles_to_ranges(vec![(0..30, style)], &[5..10, 20..25]);
-        assert_eq!(
-            clipped
-                .iter()
-                .map(|(range, _)| range.clone())
-                .collect::<Vec<_>>(),
-            vec![5..10, 20..25]
-        );
+        assert_eq!(clipped.iter().map(|(range, _)| range.clone()).collect::<Vec<_>>(), vec![5..10, 20..25]);
 
         assert!(clip_styles_to_ranges(styles, &[]).is_empty());
     }
@@ -7916,10 +7993,7 @@ mod tests {
 
         let bg_segments = vec![(8..12, gpui::red()), (12..18, gpui::blue())];
         let result = split_runs_by_bg_segments(5, &runs, &bg_segments);
-        assert_eq!(
-            result.iter().map(|run| run.len).collect::<Vec<_>>(),
-            vec![3, 2, 2, 5, 1, 23]
-        );
+        assert_eq!(result.iter().map(|run| run.len).collect::<Vec<_>>(), vec![3, 2, 2, 5, 1, 23]);
         assert_eq!(result[0].color, gpui::blue());
         assert_eq!(result[1].color, gpui::black());
         assert_eq!(result[2].color, gpui::black());
@@ -7933,10 +8007,7 @@ mod tests {
         // Single-line / plain-text / auto-grow modes never reserve empty
         // bottom space, regardless of any override.
         for override_rows in [None, Some(0), Some(3), Some(99)] {
-            assert_eq!(
-                empty_bottom_height(false, override_rows, px(800.), px(20.)),
-                px(0.),
-            );
+            assert_eq!(empty_bottom_height(false, override_rows, px(800.), px(20.)), px(0.),);
         }
     }
 
@@ -7948,10 +8019,7 @@ mod tests {
         let line_height = px(20.);
 
         // Viewport much taller than the floor → half-viewport wins.
-        assert_eq!(
-            empty_bottom_height(true, None, px(800.), line_height),
-            px(400.),
-        );
+        assert_eq!(empty_bottom_height(true, None, px(800.), line_height), px(400.),);
 
         // Viewport shorter than 2 × floor → floor wins.
         let floor = BOTTOM_MARGIN_ROWS * line_height;
@@ -7966,16 +8034,10 @@ mod tests {
 
         for rows in [0_usize, 1, 3, 8, 64] {
             let expected = rows as f32 * line_height;
-            assert_eq!(
-                empty_bottom_height(true, Some(rows), px(800.), line_height),
-                expected,
-            );
+            assert_eq!(empty_bottom_height(true, Some(rows), px(800.), line_height), expected,);
             // Tiny viewport: still exactly `n × line_height`, no floor
             // applied when caller supplied an explicit count.
-            assert_eq!(
-                empty_bottom_height(true, Some(rows), px(20.), line_height),
-                expected,
-            );
+            assert_eq!(empty_bottom_height(true, Some(rows), px(20.), line_height), expected,);
         }
     }
 
@@ -8089,5 +8151,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_cursor_surrounding_padding_default() {
+        // `None`: historical heuristic — `BOTTOM_MARGIN_ROWS` for normal
+        // viewports, falls back to one line on small viewports (less
+        // than `BOTTOM_MARGIN_ROWS × 8` rows tall).
+        let line_height = px(20.);
+
+        // Small viewport → 1-line fallback.
+        let small = BOTTOM_MARGIN_ROWS * 8 - 1;
+        assert_eq!(cursor_surrounding_padding(false, None, small, line_height), line_height,);
+
+        // Boundary at `BOTTOM_MARGIN_ROWS × 8` flips to the full margin.
+        let boundary = BOTTOM_MARGIN_ROWS * 8;
+        assert_eq!(
+            cursor_surrounding_padding(false, None, boundary, line_height),
+            BOTTOM_MARGIN_ROWS * line_height,
+        );
+
+        // Comfortably-large viewport.
+        assert_eq!(
+            cursor_surrounding_padding(false, None, 100, line_height),
+            BOTTOM_MARGIN_ROWS * line_height,
+        );
+    }
+
+    #[test]
+    fn test_cursor_surrounding_padding_explicit() {
+        // `Some(n)`: exactly `n × line_height` when the viewport has
+        // room for it; saturated against half the viewport when it
+        // doesn't.
+        let line_height = px(20.);
+
+        for lines in [0_usize, 1, 2, 5, 50] {
+            let raw = lines as f32 * line_height;
+            for visible_lines in [0_usize, 1, 8, 100] {
+                let viewport_half = (visible_lines as f32 * line_height).half();
+                assert_eq!(
+                    cursor_surrounding_padding(false, Some(lines), visible_lines, line_height,),
+                    raw.min(viewport_half),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_cursor_surrounding_padding_saturates_against_viewport() {
+        // An aggressive override on a small viewport must not produce a
+        // padding larger than half the visible region — otherwise the
+        // bottom-edge auto-scroll-into-view threshold sinks below the
+        // top-edge threshold and the per-frame scroll adjustment loses
+        // a stable fixed point.
+        let line_height = px(20.);
+
+        // Override much larger than viewport → clamped to half.
+        let visible_lines = 10;
+        let viewport_half = (visible_lines as f32 * line_height).half();
+        assert_eq!(cursor_surrounding_padding(false, Some(50), visible_lines, line_height), viewport_half,);
+
+        // Override that fits → returned unchanged.
+        let visible_lines = 40;
+        assert_eq!(cursor_surrounding_padding(false, Some(3), visible_lines, line_height), 3.0 * line_height,);
+
+        // Default heuristic still saturates if BOTTOM_MARGIN_ROWS would
+        // exceed the half-viewport bound (only possible at extreme
+        // sizes — kept for defensive completeness).
+        let visible_lines = BOTTOM_MARGIN_ROWS * 8;
+        let half = (visible_lines as f32 * line_height).half();
+        let raw = BOTTOM_MARGIN_ROWS * line_height;
+        assert_eq!(cursor_surrounding_padding(false, None, visible_lines, line_height), raw.min(half),);
     }
 }

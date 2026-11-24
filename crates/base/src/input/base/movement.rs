@@ -164,6 +164,13 @@ impl<M: InputModeKind> InputBaseState<M> {
                     // last glyph of the target row, so the caret stays on that row.
                     new_affinity = line_end_affinity;
                 }
+            } else if self.display_map.line(next_point.row).is_some_and(|line| !line.indent_segments.is_empty()) {
+                // A source line may contain several hard-break rows, including empty ones.
+                // Without glyphs, still clamp to the target visual row, never to the end
+                // of the entire source line or the interior of a concealed break token.
+                new_offset = self.display_map.display_row_column_to_offset(target_display_row, column);
+                new_offset = self.cursor_boundary(new_offset, Bias::Left);
+                new_affinity = self.display_map.offset_to_wrap_display_point(new_offset).row != target_wrap_row;
             } else {
                 // Not in visible range, use column directly.
                 let max_line_len = self.text.slice_line(next_point.row).len();
@@ -320,7 +327,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         // palette) can act on it. This is harmless when nothing is bound there.
         // With multiple cursors the others can still move, so only the
         // single-cursor case propagates.
-        if self.selections.is_single() && self.active_selection().is_empty() && self.cursor() == 0 {
+        // Concealed bytes before the caret (a hidden `# ` or `> `) count as nothing.
+        if self.selections.is_single()
+            && self.active_selection().is_empty()
+            && self.previous_visible_boundary(self.cursor()) == self.cursor()
+        {
             cx.propagate();
             return;
         }
@@ -328,7 +339,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.move_all_cursors(
             |s, sel| {
                 let offset = if sel.is_empty() {
-                    s.previous_boundary(sel.cursor_offset())
+                    s.previous_visible_boundary(sel.cursor_offset())
                 } else {
                     sel.start
                 };
@@ -346,7 +357,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         // move, so let the keystroke bubble to an ancestor.
         if self.selections.is_single()
             && self.active_selection().is_empty()
-            && self.cursor() == self.text.len()
+            && self.next_visible_boundary(self.cursor()) == self.cursor()
         {
             cx.propagate();
             return;
@@ -355,7 +366,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.move_all_cursors(
             |s, sel| {
                 let offset = if sel.is_empty() {
-                    s.next_boundary(sel.cursor_offset())
+                    s.next_visible_boundary(sel.cursor_offset())
                 } else {
                     sel.end
                 };

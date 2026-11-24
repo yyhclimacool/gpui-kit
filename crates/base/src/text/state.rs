@@ -136,6 +136,7 @@ pub struct TextViewState {
     pub(super) table_actions: Option<std::sync::Arc<TableActionsFn>>,
     pub(super) image_source: Option<std::sync::Arc<super::text_view::ImageSourceFn>>,
     pub(super) link_click_handler: Option<std::sync::Arc<LinkClickHandlerFn>>,
+    pub(super) link_hooks: super::text_view::LinkHooks,
     pub(super) link_hook: Option<std::sync::Arc<LinkFn>>,
     pub(super) link_tooltip: Option<std::sync::Arc<super::text_view::LinkTooltipFn>>,
     pub(super) hovered_link_tooltip: Option<(SharedString, gpui::AnyView)>,
@@ -200,6 +201,15 @@ impl TextViewState {
 
     /// Create a new TextViewState.
     fn new(format: TextViewFormat, text: &str, cx: &mut Context<Self>) -> Self {
+        Self::with_markdown_extensions(format, text, Arc::default(), cx)
+    }
+
+    pub(super) fn with_markdown_extensions(
+        format: TextViewFormat,
+        text: &str,
+        markdown_extensions: Arc<MarkdownExtensions>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         let selection_adapter = TextViewSelectionAdapter::new(cx.entity().downgrade(), cx);
 
@@ -254,13 +264,14 @@ impl TextViewState {
             code_block_highlighter: None,
             table_actions: None,
             link_click_handler: None,
+            link_hooks: super::text_view::LinkHooks::default(),
             link_hook: None,
             link_tooltip: None,
             hovered_link_tooltip: None,
             link_tooltip_target: None,
             task_toggle_handler: None,
             image_source: None,
-            markdown_extensions: Arc::default(),
+            markdown_extensions,
             is_selecting: false,
             preserve_inline_selection: false,
             auto_scroll: AutoScroll::default(),
@@ -1215,6 +1226,7 @@ impl Render for TextViewState {
             code_block_highlighter: self.code_block_highlighter.clone(),
             table_actions: self.table_actions.clone(),
             link_click_handler: self.link_click_handler.clone(),
+            link_hooks: self.link_hooks.clone(),
             link_hook: self.link_hook.clone(),
             task_toggle_handler: self.task_toggle_handler.clone(),
             image_source: self.image_source.clone(),
@@ -2580,6 +2592,37 @@ mod tests {
             assert_eq!(node.name(), "ticker");
             assert_eq!(node.data::<String>().map(String::as_str), Some("TSLA.US"));
         });
+    }
+
+    #[gpui::test]
+    fn configured_constructor_parses_the_initial_content_once(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let extensions = Arc::new(MarkdownExtensions::default().block_parser(|node, context| {
+            let markdown::mdast::Node::Paragraph(_) = node else {
+                return None;
+            };
+            Some(MarkdownNode::new("initial", ()).markdown(context.node_source(node).unwrap_or_default()))
+        }));
+        let state = cx.update(|cx| {
+            cx.new(|cx| {
+                TextViewState::with_markdown_extensions(
+                    super::TextViewFormat::Markdown,
+                    "configured",
+                    extensions,
+                    cx,
+                )
+            })
+        });
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.revision, 1, "construction must submit only one initial configuration");
+            assert_eq!(state.source().as_str(), "configured");
+            assert!(matches!(
+                &state.parsed_content.document.blocks[0],
+                node::BlockNode::Custom { node, .. } if node.name() == "initial"
+            ));
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| assert_eq!(state.revision, 1));
     }
 
     mod range_highlights {

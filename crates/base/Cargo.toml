@@ -98,7 +98,6 @@ gpui-fast-platform = { workspace = true, features = ["bench-support", "x11"] }
 # compiled twice: the test-support image helpers build `Frame`s.
 image = "0.25"
 indoc = "2"
-reqwest_client.workspace = true
 
 [lints]
 workspace = true

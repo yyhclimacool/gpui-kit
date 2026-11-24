@@ -844,8 +844,6 @@ impl ScrollbarAxis {
         match self {
             Self::Vertical => vec![Axis::Vertical],
             Self::Horizontal => vec![Axis::Horizontal],
-            // This should keep Horizontal first, Vertical is the primary axis
-            // if Vertical not need display, then Horizontal will not keep right margin.
             Self::Both => vec![Axis::Horizontal, Axis::Vertical],
         }
     }
@@ -1423,11 +1421,13 @@ impl Element for Scrollbar {
         state.set(inner);
 
         let mut states = vec![];
-        let mut has_both = self.axis.is_both();
         let scroll_size = self
             .scroll_size
             .unwrap_or(self.scroll_handle.content_size());
         let scroll_viewport_size = self.scroll_viewport_size.unwrap_or(hitbox.size);
+        // Reserve the shared corner only when the vertical scrollbar will exist.
+        let has_vertical =
+            self.axis.has_vertical() && scroll_size.height > scroll_viewport_size.height;
 
         for axis in self.axis.all().into_iter() {
             let is_vertical = axis.is_vertical();
@@ -1454,19 +1454,24 @@ impl Element for Scrollbar {
                     )
                 };
 
-            // The horizontal scrollbar is set avoid overlapping with the vertical scrollbar, if the vertical scrollbar is visible.
-            let margin = if has_both && !is_vertical {
+            // The horizontal scrollbar avoids overlapping a visible vertical scrollbar.
+            let margin = if has_vertical && !is_vertical {
                 track_width
             } else {
                 px(0.)
             };
 
-            // Hide scrollbar, if the scroll area is smaller than the container.
+            // Hide scrollbar, if the scroll area is smaller than the scroll viewport.
             if scroll_area_size <= scroll_viewport_size {
-                has_both = false;
                 continue;
             }
 
+            let horizontal_origin_x = hitbox.origin.x
+                + if self.placement.is_left() {
+                    margin
+                } else {
+                    px(0.)
+                };
             let bounds = Bounds {
                 origin: if is_vertical {
                     if self.placement.is_left() {
@@ -1478,10 +1483,10 @@ impl Element for Scrollbar {
                         )
                     }
                 } else if self.placement.is_top() {
-                    hitbox.origin
+                    point(horizontal_origin_x, hitbox.origin.y)
                 } else {
                     point(
-                        hitbox.origin.x,
+                        horizontal_origin_x,
                         hitbox.origin.y + hitbox.size.height - track_width,
                     )
                 },
@@ -1489,7 +1494,7 @@ impl Element for Scrollbar {
                     width: if is_vertical {
                         track_width
                     } else {
-                        hitbox.size.width
+                        (hitbox.size.width - margin).max(px(0.))
                     },
                     height: if is_vertical {
                         hitbox.size.height
@@ -1548,13 +1553,9 @@ impl Element for Scrollbar {
             } else {
                 bounds.origin.x
             };
-            let track_origin = if !is_vertical && self.placement.is_left() {
-                origin + margin
-            } else {
-                origin
-            };
+            // `bounds` already excludes and, on the left, starts after the shared corner.
             let geometry = ThumbGeometry::new(
-                track_origin,
+                origin,
                 container_size,
                 scroll_viewport_size,
                 scroll_area_size,
@@ -1564,7 +1565,7 @@ impl Element for Scrollbar {
             );
             let (_, _, _, _, active_inset, _, active_min_length) = self.style_for_active(cx);
             let active_geometry = ThumbGeometry::new(
-                track_origin,
+                origin,
                 container_size,
                 scroll_viewport_size,
                 scroll_area_size,
@@ -1923,6 +1924,7 @@ impl Element for Scrollbar {
                                 && event.button == MouseButton::Left
                                 && state.get().dragged_axis == Some(axis)
                             {
+                                // Never discard the final position when the last move was throttled.
                                 scroll_handle.set_offset(active_geometry.drag_offset(
                                     axis,
                                     event.position,
@@ -1931,6 +1933,7 @@ impl Element for Scrollbar {
                                 ));
                                 scroll_handle.end_drag();
                                 state.set(state.get().with_unset_drag_pos(Instant::now()));
+                                cx.stop_propagation();
                                 cx.notify(view_id);
                             }
                         }
@@ -1951,6 +1954,52 @@ mod tests {
         Context, InteractiveElement as _, Modifiers, MouseButton, ParentElement as _, Render,
         Styled as _, TestAppContext, VisualTestContext, div,
     };
+
+    #[test]
+    fn painted_thumb_and_drag_offset_round_trip_with_insets_and_minimum_length() {
+        for (container, content, track) in
+            [(100., 500., 100.), (100., 500., 84.), (800., 1200., 800.)]
+        {
+            let geometry = ThumbGeometry::new(
+                px(0.),
+                px(track),
+                px(container),
+                px(content),
+                px(0.),
+                px(4.),
+                px(48.),
+            );
+            for fraction in [0., 0.1, 0.5, 0.9, 1.] {
+                let offset = -geometry.extent * fraction;
+                let recovered = geometry.offset(geometry.start(offset), px(0.));
+                assert!((recovered - offset).abs() < px(0.001));
+            }
+            assert_eq!(geometry.offset(px(-100.), px(0.)), px(0.));
+            assert_eq!(
+                geometry.offset(px(track + 100.), px(0.)),
+                -geometry.extent
+            );
+        }
+    }
+
+    #[test]
+    fn short_track_never_produces_negative_thumb_or_travel() {
+        for track in [0., 6., 30.] {
+            let geometry = ThumbGeometry::new(
+                px(0.),
+                px(track),
+                px(100.),
+                px(500.),
+                px(0.),
+                px(4.),
+                px(48.),
+            );
+            assert!(geometry.length >= px(0.));
+            assert_eq!(geometry.travel, px(0.));
+            assert!(geometry.start(px(-400.)) + geometry.length <= px(track));
+            assert_eq!(geometry.offset(px(10.), px(0.)), px(0.));
+        }
+    }
 
     #[test]
     fn thumb_radius_is_limited_by_its_actual_bounds() {
@@ -2762,6 +2811,94 @@ mod tests {
         cx.simulate_click(point(px(80.), px(95.)), Modifiers::default());
         assert!(horizontal.offset().x < px(0.));
         assert_eq!(horizontal.offset().y, px(0.));
+    }
+
+    #[gpui::test]
+    fn track_click_centers_thumb_at_the_clicked_position(cx: &mut TestAppContext) {
+        let (cx, handle) = harness(
+            cx,
+            ScrollbarAxis::Vertical,
+            ScrollbarMode::Always,
+            size(px(100.), px(500.)),
+        );
+        cx.simulate_click(point(px(95.), px(50.)), Modifiers::default());
+        assert_eq!(handle.offset(), point(px(0.), px(-200.)));
+    }
+
+    #[gpui::test]
+    fn horizontal_track_click_reaches_end_before_shared_corner(cx: &mut TestAppContext) {
+        let (cx, handle) = harness(
+            cx,
+            ScrollbarAxis::Both,
+            ScrollbarMode::Always,
+            size(px(500.), px(500.)),
+        );
+        // The vertical track reserves the last 16 pixels of the horizontal track.
+        cx.simulate_click(point(px(60.), px(95.)), Modifiers::default());
+        assert_eq!(handle.offset(), point(px(-400.), px(0.)));
+    }
+
+    #[gpui::test]
+    fn horizontal_track_uses_full_width_without_vertical_overflow(cx: &mut TestAppContext) {
+        let (cx, handle) = harness(
+            cx,
+            ScrollbarAxis::Both,
+            ScrollbarMode::Always,
+            size(px(500.), px(100.)),
+        );
+        cx.simulate_click(point(px(50.), px(95.)), Modifiers::default());
+        assert_eq!(handle.offset(), point(px(-200.), px(0.)));
+    }
+
+    #[gpui::test]
+    fn right_click_does_not_scroll_or_start_dragging(cx: &mut TestAppContext) {
+        let (cx, handle) = harness(
+            cx,
+            ScrollbarAxis::Vertical,
+            ScrollbarMode::Always,
+            size(px(100.), px(500.)),
+        );
+        for y in [20., 80.] {
+            let position = point(px(95.), px(y));
+            cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+        }
+        assert_eq!(handle.offset(), Point::default());
+        assert_eq!(handle.drag_starts.get(), 0);
+    }
+
+    #[gpui::test]
+    fn releasing_thumb_without_moving_keeps_offset(cx: &mut TestAppContext) {
+        let (cx, handle) = harness(
+            cx,
+            ScrollbarAxis::Vertical,
+            ScrollbarMode::Always,
+            size(px(100.), px(500.)),
+        );
+        let position = point(px(95.), px(20.));
+        cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(position, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+        assert_eq!(handle.offset(), Point::default());
+    }
+
+    #[gpui::test]
+    fn fast_thumb_drag_applies_the_release_position(cx: &mut TestAppContext) {
+        let (cx, handle) = harness(
+            cx,
+            ScrollbarAxis::Vertical,
+            ScrollbarMode::Always,
+            size(px(100.), px(500.)),
+        );
+        cx.simulate_mouse_down(
+            point(px(95.), px(20.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        let end = point(px(95.), px(46.));
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        assert_eq!(handle.offset(), point(px(0.), px(-200.)));
     }
 
     #[gpui::test]

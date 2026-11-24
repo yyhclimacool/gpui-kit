@@ -31,6 +31,7 @@ pub(super) struct InlineFlow {
     id: ElementId,
     items: Vec<InlineFlowItem>,
     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
+    link_hooks: super::text_view::LinkHooks,
     /// The block editor leaf this flow renders (design D3): its fragments
     /// and atoms are reported to the editor sink as pieces.
     editor_key: Option<u64>,
@@ -202,6 +203,7 @@ enum PositionedFragment {
         selection_bounds: Bounds<Pixels>,
     },
     Text {
+        row: usize,
         item_ix: usize,
         origin: gpui::Point<Pixels>,
         size: Size<Pixels>,
@@ -215,6 +217,7 @@ enum PositionedFragment {
         code_background: Option<CodeBox>,
     },
     Image {
+        row: usize,
         item_ix: usize,
         origin: gpui::Point<Pixels>,
         size: Size<Pixels>,
@@ -329,8 +332,14 @@ impl InlineFlow {
             id: id.into(),
             items,
             link_click_handler,
+            link_hooks: super::text_view::LinkHooks::default(),
             editor_key: None,
         }
+    }
+
+    pub(super) fn link_hooks(mut self, hooks: super::text_view::LinkHooks) -> Self {
+        self.link_hooks = hooks;
+        self
     }
 
     pub(super) fn editor_key(mut self, key: Option<u64>) -> Self {
@@ -348,8 +357,9 @@ impl InlineFlow {
         _title: &str,
         size: Size<Pixels>,
         link_click_handler: Option<Arc<LinkClickHandlerFn>>,
+        link_hooks: &super::text_view::LinkHooks,
     ) -> AnyElement {
-        img(source.clone())
+        let element = img(source.clone())
             .id(ix)
             .object_fit(ObjectFit::Contain)
             .max_w(relative(1.))
@@ -358,7 +368,8 @@ impl InlineFlow {
             .when_some(link.clone(), |this, link| {
                 linked_image(this, link.url, link_click_handler)
             })
-            .into_any_element()
+            .into_any_element();
+        if let Some(link) = link { link_hooks.image(element, link.clone()) } else { element }
     }
 }
 
@@ -489,6 +500,7 @@ impl Element for InlineFlow {
         let typography = request_layout.typography.clone();
         let text_style = &typography.text_style;
         let mut elements = Vec::with_capacity(layout.fragments.len());
+        let hitbox = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);
 
         // A reveal goes to the fragment it starts in. A line break lays out
         // no fragment, so a reveal starting on one, or on an empty line, goes
@@ -638,6 +650,7 @@ impl Element for InlineFlow {
                     });
                 }
                 PositionedFragment::Text {
+                    row,
                     item_ix,
                     origin,
                     size: fragment_size,
@@ -683,6 +696,7 @@ impl Element for InlineFlow {
                         highlights.clone(),
                         self.link_click_handler.clone(),
                     )
+                    .link_hooks(self.link_hooks.on_flow_row(*row, &hitbox))
                     .selection_source(source_state.clone(), source_range.clone())
                     .range_backgrounds(slice_ranges(
                         backgrounds,
@@ -740,6 +754,7 @@ impl Element for InlineFlow {
                     });
                 }
                 PositionedFragment::Image {
+                    row,
                     item_ix,
                     origin,
                     size: fragment_size,
@@ -763,6 +778,7 @@ impl Element for InlineFlow {
                         title.as_str(),
                         fragment_size,
                         self.link_click_handler.clone(),
+                        &self.link_hooks.on_flow_row(*row, &hitbox),
                     );
                     element.prepaint_as_root(
                         bounds.origin + origin,
@@ -1102,7 +1118,7 @@ fn layout_measured_flow(
     let body_overflow_above = (body_line.ascent - body_baseline).max(Pixels::ZERO);
     let body_overflow_below = (body_line.descent - (line_height - body_baseline)).max(Pixels::ZERO);
 
-    for line_range in line_ranges {
+    for (row, line_range) in line_ranges.into_iter().enumerate() {
         let mut line_fragments = Vec::new();
         let mut line_width = Pixels::ZERO;
         let mut line_ascent = body_baseline;
@@ -1208,8 +1224,7 @@ fn layout_measured_flow(
                 }
                 MeasureItem::Image { .. } => {
                     if line_range.start <= item_start && item_end <= line_range.end {
-                        let size = image_sizes[item_ix]
-                            .expect("image size should be measured before layout");
+                        let size = image_sizes[item_ix].expect("image size should be measured before layout");
                         line_width += size.width;
                         let baseline = (size.height / 2. + body_baseline - line_height / 2.)
                             .max(Pixels::ZERO)
@@ -1271,6 +1286,7 @@ fn layout_measured_flow(
                     highlights,
                     code_background,
                 } => PositionedFragment::Text {
+                    row,
                     item_ix: fragment.item_ix,
                     origin,
                     size: fragment.size,
@@ -1283,11 +1299,9 @@ fn layout_measured_flow(
                     code_background: code_background
                         .map(|code| code.offset(origin + point(Pixels::ZERO, leading))),
                 },
-                LineFragmentKind::Image => PositionedFragment::Image {
-                    item_ix: fragment.item_ix,
-                    origin,
-                    size: fragment.size,
-                },
+                LineFragmentKind::Image => {
+                    PositionedFragment::Image { row, item_ix: fragment.item_ix, origin, size: fragment.size }
+                }
             };
             x += fragment.size.width;
             fragments.push(positioned);
@@ -1549,9 +1563,7 @@ fn line_ranges(
     };
     let rem_size = window.rem_size();
     let font_size = text_style.font_size.to_pixels(rem_size);
-    let mut wrapper = window
-        .text_system()
-        .line_wrapper(text_style.font(), font_size);
+    let mut wrapper = window.text_system().line_wrapper(text_style.font(), font_size);
     let mut ranges = Vec::new();
 
     for hard_line in hard_lines {
@@ -2063,11 +2075,7 @@ fn push_text_wrap_fragments<'a>(
         let rem_size = window.rem_size();
         let measured_font_size = highlight.font_size(font_size, rem_size);
         let measure = |text: &str| {
-            let runs = text_runs(
-                text.len(),
-                text_style,
-                &[(0..text.len(), highlight.clone())],
-            );
+            let runs = text_runs(text.len(), text_style, &[(0..text.len(), highlight.clone())]);
             window
                 .text_system()
                 .layout_line(text, measured_font_size, &runs, None)
@@ -2153,10 +2161,9 @@ fn image_size(
 ) -> Size<Pixels> {
     let base_size = AbsoluteLength::Pixels(line_height);
     match (width, height) {
-        (Some(width), Some(height)) => size(
-            width.to_pixels(base_size, rem_size),
-            height.to_pixels(base_size, rem_size),
-        ),
+        (Some(width), Some(height)) => {
+            size(width.to_pixels(base_size, rem_size), height.to_pixels(base_size, rem_size))
+        }
         (Some(width), None) => {
             let width = width.to_pixels(base_size, rem_size);
             let height = intrinsic_size
@@ -2189,12 +2196,7 @@ fn inline_image_size_for_line(line_height: Pixels) -> Size<Pixels> {
     size(side, side)
 }
 
-fn shape_line(
-    text: SharedString,
-    font_size: Pixels,
-    runs: &[TextRun],
-    window: &mut Window,
-) -> ShapedLine {
+fn shape_line(text: SharedString, font_size: Pixels, runs: &[TextRun], window: &mut Window) -> ShapedLine {
     window.text_system().shape_line(text, font_size, runs, None)
 }
 
@@ -2228,8 +2230,7 @@ pub(super) fn slice_ranges<T, U>(
         .filter_map(|(range, value)| {
             let clipped_start = range.start.max(start);
             let clipped_end = range.end.min(end);
-            (clipped_start < clipped_end)
-                .then(|| map((clipped_start - start)..(clipped_end - start), value))
+            (clipped_start < clipped_end).then(|| map((clipped_start - start)..(clipped_end - start), value))
         })
         .collect()
 }
@@ -2640,15 +2641,11 @@ mod tests {
             .collect::<Vec<_>>();
         let first_y = text_lines[0].1;
         assert!(
-            text_lines
-                .iter()
-                .any(|(text, y)| text.contains("code_span_here") && *y == first_y),
+            text_lines.iter().any(|(text, y)| text.contains("code_span_here") && *y == first_y),
             "the span stays on the first line: {text_lines:?}"
         );
         assert!(
-            text_lines
-                .iter()
-                .any(|(text, y)| *text == "end" && *y > first_y),
+            text_lines.iter().any(|(text, y)| *text == "end" && *y > first_y),
             "the trailing word wraps to a second line: {text_lines:?}"
         );
     }
@@ -3132,13 +3129,9 @@ mod tests {
                     .fragments
                     .iter()
                     .filter_map(|fragment| match fragment {
-                        PositionedFragment::Text {
-                            text,
-                            font_size,
-                            origin,
-                            size,
-                            ..
-                        } => Some((text.as_ref(), *font_size, origin.y, *size)),
+                        PositionedFragment::Text { text, font_size, origin, size, .. } => {
+                            Some((text.as_ref(), *font_size, origin.y, *size))
+                        }
                         _ => None,
                     })
                     .collect::<Vec<_>>();

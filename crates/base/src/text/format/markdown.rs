@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ops::Range,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use gpui::SharedString;
 use markdown::{
@@ -78,15 +82,56 @@ fn plain_text_root(source: &str) -> Node {
 /// Parse Markdown into a tree of nodes.
 pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
     let options = cx.markdown_extensions.parse_options();
-    let mut root = match to_mdast(source, &options) {
-        Some(result) => result?,
-        None => return Ok(ast_to_document(source, plain_text_root(source), cx)),
+    let cell = {
+        static CACHE: OnceLock<Mutex<AstCache>> = OnceLock::new();
+        CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cell(source, cx.markdown_extensions.syntax_key())
     };
+    // Pure syntax is shared across positions and windows. Extension conversion
+    // remains per view because offsets and custom parser callbacks can differ.
+    let ast = cell
+        .get_or_init(|| match to_mdast(source, &options) {
+            Some(result) => result.map(Arc::new),
+            None => Ok(Arc::new(plain_text_root(source))),
+        })
+        .clone()?;
+    let mut root = (*ast).clone();
     let mut prose = options;
     prose.constructs.math_text = false;
     prose.constructs.math_flow = false;
     flatten_unclaimed_math(&mut root, source, &prose, cx);
     Ok(ast_to_document(source, root, cx))
+}
+
+type AstCell = Arc<OnceLock<Result<Arc<Node>, SharedString>>>;
+#[derive(Default)]
+struct AstCache {
+    entries: VecDeque<(String, (bool, bool, bool), AstCell)>,
+    bytes: usize,
+}
+impl AstCache {
+    fn cell(&mut self, source: &str, syntax: (bool, bool, bool)) -> AstCell {
+        const LIMIT: usize = 32 * 1024 * 1024;
+        if let Some(index) = self.entries.iter().position(|(text, key, _)| text == source && *key == syntax) {
+            let entry = self.entries.remove(index).unwrap();
+            let cell = entry.2.clone();
+            self.entries.push_back(entry);
+            return cell;
+        }
+        let cell = Arc::new(OnceLock::new());
+        if source.len() <= LIMIT {
+            while self.entries.len() >= 128 || self.bytes + source.len() > LIMIT {
+                let Some((old, _, _)) = self.entries.pop_front() else { break };
+                self.bytes -= old.len();
+            }
+            self.bytes += source.len();
+            self.entries.push_back((source.into(), syntax, cell.clone()));
+        }
+        cell
+    }
 }
 
 /// Math parsing is on by default, so prose that merely contains two dollar
@@ -564,10 +609,7 @@ fn merge_children_with_mark(
             }));
 
             for (range, child_mark) in node.marks {
-                merged_marks.push((
-                    range.start + merged_offset..range.end + merged_offset,
-                    child_mark,
-                ));
+                merged_marks.push((range.start + merged_offset..range.end + merged_offset, child_mark));
             }
 
             if let Some(mut image) = node.image {
@@ -1022,10 +1064,7 @@ fn parse_paragraph(
                 source,
                 paragraph,
                 &val.children,
-                TextMark {
-                    link: link_mark,
-                    ..Default::default()
-                },
+                TextMark { link: link_mark, ..Default::default() },
                 cx,
             );
         }
@@ -1119,16 +1158,14 @@ fn parse_paragraph(
                 url: "".into(),
                 title: link.label.clone().map(Into::into),
                 identifier: Some(link.identifier.clone().into()),
+                ..Default::default()
             };
 
             text = merge_children_with_mark(
                 source,
                 paragraph,
                 &link.children,
-                TextMark {
-                    link: Some(link_mark),
-                    ..Default::default()
-                },
+                TextMark { link: Some(link_mark), ..Default::default() },
                 cx,
             );
         }
@@ -1152,6 +1189,7 @@ fn collect_definitions(node: &Node, definitions: &mut BTreeMap<String, LinkMark>
                 url: def.url.clone().into(),
                 identifier: Some(def.identifier.clone().into()),
                 title: def.title.clone().map(Into::into),
+                ..Default::default()
             });
     }
     if let Some(children) = node.children() {
@@ -1288,10 +1326,7 @@ fn take_surface_marker(
 fn new_span(pos: Option<markdown::unist::Position>, cx: &NodeContext) -> Option<Span> {
     let pos = pos?;
 
-    Some(Span {
-        start: cx.offset + pos.start.offset,
-        end: cx.offset + pos.end.offset,
-    })
+    Some(Span { start: cx.offset + pos.start.offset, end: cx.offset + pos.end.offset })
 }
 
 /// The `[ ]` / `[x]` marker of a task list item, which mdast does not keep.
@@ -1338,15 +1373,8 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
             BlockNode::Paragraph(paragraph)
         }
         Node::Blockquote(val) => {
-            let children = val
-                .children
-                .into_iter()
-                .map(|c| ast_to_node(source, c, cx))
-                .collect();
-            BlockNode::Blockquote {
-                children,
-                span: new_span(val.position, cx),
-            }
+            let children = val.children.into_iter().map(|c| ast_to_node(source, c, cx)).collect();
+            BlockNode::Blockquote { children, span: new_span(val.position, cx) }
         }
         Node::List(list) => {
             let children = list
@@ -1393,11 +1421,7 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
             let mut paragraph = Paragraph::default();
             parse_inline_children(source, &mut paragraph, &val.children, cx);
 
-            BlockNode::Heading {
-                level: val.depth,
-                children: paragraph,
-                span: new_span(val.position, cx),
-            }
+            BlockNode::Heading { level: val.depth, children: paragraph, span: new_span(val.position, cx) }
         }
         Node::Math(val) => {
             let span = new_span(val.position, cx);
@@ -1449,17 +1473,10 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
             paragraph.span = new_span(val.position, cx);
             BlockNode::Paragraph(paragraph)
         }
-        Node::ThematicBreak(val) => BlockNode::HorizontalRule {
-            span: new_span(val.position, cx),
-        },
+        Node::ThematicBreak(val) => BlockNode::HorizontalRule { span: new_span(val.position, cx) },
         Node::Table(val) => {
             let mut table = Table::default();
-            table.column_aligns = val
-                .align
-                .clone()
-                .into_iter()
-                .map(|align| align.into())
-                .collect();
+            table.column_aligns = val.align.clone().into_iter().map(|align| align.into()).collect();
             val.children.iter().for_each(|c| {
                 if let Node::TableRow(row) = c {
                     parse_table_row(source, &mut table, row, cx);
@@ -1472,13 +1489,10 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
         Node::FootnoteDefinition(def) => {
             let mut paragraph = Paragraph::default();
             let prefix = format!("[{}]: ", def.identifier);
-            paragraph.push(InlineNode::new(&prefix).marks(vec![(
-                0..prefix.len(),
-                TextMark {
-                    italic: true,
-                    ..Default::default()
-                },
-            )]));
+            paragraph.push(
+                InlineNode::new(&prefix)
+                    .marks(vec![(0..prefix.len(), TextMark { italic: true, ..Default::default() })]),
+            );
 
             parse_inline_children(source, &mut paragraph, &def.children, cx);
             paragraph.span = new_span(def.position, cx);
@@ -1502,6 +1516,34 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_syntax_cache_uses_options_and_evicts_oldest_entries() {
+        let mut cache = AstCache::default();
+        let first = cache.cell("same", (false, false, false));
+        assert!(Arc::ptr_eq(&first, &cache.cell("same", (false, false, false))));
+        assert!(!Arc::ptr_eq(&first, &cache.cell("same", (true, false, false))));
+        assert!(!Arc::ptr_eq(&first, &cache.cell("same", (false, false, true))));
+        for i in 0..128 {
+            cache.cell(&format!("entry {i}"), (false, false, false));
+        }
+        assert_eq!(cache.entries.len(), 128);
+        assert!(!Arc::ptr_eq(&first, &cache.cell("same", (false, false, false))));
+        assert_eq!(cache.bytes, cache.entries.iter().map(|(s, _, _)| s.len()).sum::<usize>());
+        let full_source = "a".repeat(32 * 1024 * 1024);
+        let full = cache.cell(&full_source, (false, false, false));
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.bytes, full_source.len());
+        assert!(Arc::ptr_eq(&full, &cache.cell(&full_source, (false, false, false))));
+        cache.cell("new", (false, false, false));
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.bytes, 3);
+        let oversized = "b".repeat(32 * 1024 * 1024 + 1);
+        let first = cache.cell(&oversized, (false, false, false));
+        assert!(!Arc::ptr_eq(&first, &cache.cell(&oversized, (false, false, false))));
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.bytes, 3);
+    }
     use gpui::ParentElement;
 
     #[test]
@@ -2458,10 +2500,7 @@ mod tests {
             .expect("expected emphasized text");
 
         assert!(
-            bold_italic
-                .marks
-                .iter()
-                .any(|(_, mark)| mark.bold && mark.italic),
+            bold_italic.marks.iter().any(|(_, mark)| mark.bold && mark.italic),
             "nested emphasis should produce a bold and italic mark"
         );
     }
@@ -2566,10 +2605,7 @@ mod tests {
         assert_eq!(paragraph.children[0].text.as_ref(), "Before ");
         assert_eq!(paragraph.children[2].text.as_ref(), " after.");
 
-        let image = paragraph.children[1]
-            .image
-            .as_ref()
-            .expect("expected inline html image");
+        let image = paragraph.children[1].image.as_ref().expect("expected inline html image");
         assert_eq!(image.url.as_ref(), "https://example.com/avatar.png");
         assert_eq!(image.width, Some(gpui::px(32.).into()));
         assert_eq!(image.height, Some(gpui::px(32.).into()));
@@ -2578,11 +2614,9 @@ mod tests {
     #[test]
     fn test_inline_html_image_without_size_stays_in_markdown_paragraph() {
         let mut cx = NodeContext::default();
-        let document = parse(
-            r#"Before <img src="https://avatars.githubusercontent.com/u/5518"> after."#,
-            &mut cx,
-        )
-        .unwrap();
+        let document =
+            parse(r#"Before <img src="https://avatars.githubusercontent.com/u/5518"> after."#, &mut cx)
+                .unwrap();
 
         let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
             panic!("expected paragraph");
@@ -2592,14 +2626,8 @@ mod tests {
         assert_eq!(paragraph.children[0].text.as_ref(), "Before ");
         assert_eq!(paragraph.children[2].text.as_ref(), " after.");
 
-        let image = paragraph.children[1]
-            .image
-            .as_ref()
-            .expect("expected inline html image");
-        assert_eq!(
-            image.url.as_ref(),
-            "https://avatars.githubusercontent.com/u/5518"
-        );
+        let image = paragraph.children[1].image.as_ref().expect("expected inline html image");
+        assert_eq!(image.url.as_ref(), "https://avatars.githubusercontent.com/u/5518");
         assert_eq!(image.width, None);
         assert_eq!(image.height, None);
     }
@@ -2648,11 +2676,7 @@ mod tests {
             panic!("expected paragraph");
         };
 
-        let texts: Vec<_> = paragraph
-            .children
-            .iter()
-            .map(|child| child.text.as_ref())
-            .collect();
+        let texts: Vec<_> = paragraph.children.iter().map(|child| child.text.as_ref()).collect();
         assert_eq!(texts, ["a b", "\n", "c"]);
     }
 
@@ -2660,10 +2684,7 @@ mod tests {
     /// renders as a newline, instead of joining the two lines.
     #[test]
     fn test_hard_break_renders_newline() {
-        for source in [
-            "Owner: Jane  \nPersona: assistant",
-            "Owner: Jane\\\nPersona: assistant",
-        ] {
+        for source in ["Owner: Jane  \nPersona: assistant", "Owner: Jane\\\nPersona: assistant"] {
             let mut cx = NodeContext::default();
             let document = parse(source, &mut cx).unwrap();
 
@@ -2684,14 +2705,8 @@ mod tests {
         let mut cx = NodeContext::default();
         let document = parse(source, &mut cx).unwrap();
 
-        assert!(matches!(
-            document.blocks[0],
-            BlockNode::HorizontalRule { .. }
-        ));
-        let BlockNode::Heading {
-            level, children, ..
-        } = &document.blocks[1]
-        else {
+        assert!(matches!(document.blocks[0], BlockNode::HorizontalRule { .. }));
+        let BlockNode::Heading { level, children, .. } = &document.blocks[1] else {
             panic!("expected setext heading");
         };
         assert_eq!(*level, 2);
@@ -2701,10 +2716,7 @@ mod tests {
     #[test]
     fn non_mapping_yaml_frontmatter_falls_back_to_code_block() {
         let extensions = MarkdownExtensions::default().frontmatter();
-        let mut cx = NodeContext {
-            markdown_extensions: extensions.into(),
-            ..NodeContext::default()
-        };
+        let mut cx = NodeContext { markdown_extensions: extensions.into(), ..NodeContext::default() };
         let document = parse("---\n- name: example\n---", &mut cx).unwrap();
 
         let BlockNode::CodeBlock(code_block) = &document.blocks[0] else {
@@ -2752,10 +2764,7 @@ mod tests {
     fn custom_block_parser_converts_ticker_syntax_to_custom_node() {
         let extensions = MarkdownExtensions::default().block_parser(parse_ticker_block);
 
-        let mut cx = NodeContext {
-            markdown_extensions: extensions.into(),
-            ..NodeContext::default()
-        };
+        let mut cx = NodeContext { markdown_extensions: extensions.into(), ..NodeContext::default() };
         let document = parse("$TSLA.US", &mut cx).unwrap();
 
         let BlockNode::Custom { node, .. } = &document.blocks[0] else {
@@ -2764,12 +2773,7 @@ mod tests {
         assert_eq!(node.name(), "ticker");
         assert_eq!(node.as_text(), "$TSLA.US");
         assert_eq!(node.as_markdown(), "$TSLA.US");
-        assert_eq!(
-            node.data::<Ticker>(),
-            Some(&Ticker {
-                symbol: "TSLA.US".to_string()
-            })
-        );
+        assert_eq!(node.data::<Ticker>(), Some(&Ticker { symbol: "TSLA.US".to_string() }));
         assert_eq!(document.text(), "$TSLA.US\n");
         assert_eq!(document.to_markdown(), "$TSLA.US");
     }
@@ -3156,21 +3160,13 @@ mod tests {
     fn custom_block_plugin_registers_parser_and_renderer() {
         let extensions = MarkdownExtensions::default().plugin(TickerPlugin::new("ticker"));
 
-        let mut cx = NodeContext {
-            markdown_extensions: extensions.into(),
-            ..NodeContext::default()
-        };
+        let mut cx = NodeContext { markdown_extensions: extensions.into(), ..NodeContext::default() };
         let document = parse("$TSLA.US", &mut cx).unwrap();
 
         let BlockNode::Custom { node, .. } = &document.blocks[0] else {
             panic!("expected custom markdown node");
         };
         assert_eq!(node.name(), "ticker");
-        assert_eq!(
-            node.data::<Ticker>(),
-            Some(&Ticker {
-                symbol: "TSLA.US".to_string()
-            })
-        );
+        assert_eq!(node.data::<Ticker>(), Some(&Ticker { symbol: "TSLA.US".to_string() }));
     }
 }

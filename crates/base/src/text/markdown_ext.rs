@@ -29,8 +29,7 @@ pub type MarkdownBlockParserFn =
     dyn for<'a> Fn(&mdast::Node, &MarkdownParseContext<'a>) -> Option<MarkdownNode> + Send + Sync;
 
 /// Type for a custom Markdown block renderer.
-pub type MarkdownBlockRenderFn =
-    dyn Fn(&MarkdownNode, &mut Window, &mut App) -> AnyElement + Send + Sync;
+pub type MarkdownBlockRenderFn = dyn Fn(&MarkdownNode, &mut Window, &mut App) -> AnyElement + Send + Sync;
 
 /// Builds the container of a [block surface](MarkdownExtensions::block_surface).
 pub type BlockSurfaceRenderFn = dyn Fn(&mut Window, &mut App) -> Div + Send + Sync;
@@ -215,11 +214,7 @@ impl MarkdownNode {
     }
 
     pub(crate) fn to_markdown(&self) -> String {
-        if self.markdown.is_empty() {
-            self.text.to_string()
-        } else {
-            self.markdown.to_string()
-        }
+        if self.markdown.is_empty() { self.text.to_string() } else { self.markdown.to_string() }
     }
 }
 
@@ -429,6 +424,7 @@ impl MarkdownExtensions {
             && self.disable_raw_html == other.disable_raw_html
             && self.block_parsers.len() == other.block_parsers.len()
             && self.block_renderers.len() == other.block_renderers.len()
+            && self.block_renderers.keys().all(|name| other.block_renderers.contains_key(name))
             && self.inline_parsers.len() == other.inline_parsers.len()
             && self.inline_renderers.len() == other.inline_renderers.len()
             && self.block_surfaces.len() == other.block_surfaces.len()
@@ -440,10 +436,6 @@ impl MarkdownExtensions {
                 .inline_renderers
                 .keys()
                 .all(|name| other.inline_renderers.contains_key(name))
-            && self
-                .block_renderers
-                .keys()
-                .all(|name| other.block_renderers.contains_key(name))
     }
 
     pub(crate) fn push_block_parser<F>(&mut self, parser: F)
@@ -490,6 +482,14 @@ impl MarkdownExtensions {
             options.constructs.mdx_jsx_text = true;
         }
         options
+    }
+
+    pub(crate) fn syntax_key(&self) -> (bool, bool, bool) {
+        (
+            self.enable_frontmatter,
+            self.enable_mdx,
+            self.disable_raw_html,
+        )
     }
 
     pub(crate) fn has_block_surfaces(&self) -> bool {
@@ -559,9 +559,7 @@ impl MarkdownExtensions {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        self.block_renderers
-            .get(node.name())
-            .map(|render| render(node, window, cx))
+        self.block_renderers.get(node.name()).map(|render| render(node, window, cx))
     }
 
     fn bump_revision(&mut self) {
