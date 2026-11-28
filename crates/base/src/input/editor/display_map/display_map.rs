@@ -287,9 +287,11 @@ impl DisplayMap {
         conceal: Vec<Range<usize>>,
         hard_breaks: Vec<Range<usize>>,
         fonts: Vec<(Range<usize>, super::FontOverride)>,
+        presentation: crate::input::TextPresentation,
         cx: &mut App,
     ) {
-        self.wrap_map.set_conceal(conceal, hard_breaks, fonts, cx);
+        self.wrap_map
+            .set_conceal(conceal, hard_breaks, fonts, presentation, cx);
         self.rebuild_fold_projection();
     }
 

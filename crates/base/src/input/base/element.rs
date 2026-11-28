@@ -22,9 +22,11 @@ use std::{collections::BTreeSet, ops::Range, rc::Rc};
 use crate::{
     Scrollbar, ScrollbarPlacement,
     input::{
-        RopeExt as _,
+        InlineContent, InputInline, RopeExt as _,
         blink_cursor::CURSOR_WIDTH,
-        display_map::{ConcealMap, LineLayout},
+        display_map::{
+            ConcealMap, InlineDrawing, LineLayout, layout_with_inline_widths, presented_chars,
+        },
     },
 };
 
@@ -1317,21 +1319,27 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         bounds: &Bounds<Pixels>,
     ) -> Option<Path> {
         let corners = Self::layout_range_corners(&range, last_layout)?;
-        let points = frame_outline_points(&corners);
         let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
         let mut builder = gpui::PathBuilder::fill();
-        builder.move_to(origin + *points.first()?);
-        for point in points.iter().skip(1) {
-            builder.line_to(origin + *point);
+        for connected in corners.chunk_by(|row, next| {
+            row.bottom_left.y == next.top_left.y
+                && row.bottom_right.x >= next.top_left.x
+                && next.top_right.x >= row.bottom_left.x
+        }) {
+            let points = frame_outline_points(connected);
+            builder.move_to(origin + points[0]);
+            for point in points.iter().skip(1) {
+                builder.line_to(origin + *point);
+            }
+            builder.close();
         }
-        builder.close();
         builder.build().ok()
     }
 
     /// Project a buffer range through the visible (non-folded) shaped lines.
     /// Half-open intersections give soft-wrap ends their trailing affinity and
     /// prevent ranges on later lines from painting an earlier line's first glyph.
-    fn layout_range_corners(
+    pub(super) fn layout_range_corners(
         range: &Range<usize>,
         last_layout: &LastLayout,
     ) -> Option<Vec<Corners<Point<Pixels>>>> {
@@ -1341,41 +1349,45 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             return None;
         }
 
-        let mut row_offset: isize = 0;
         let mut corners = Vec::new();
-        for (&line_offset, line) in last_layout
+        for ((&line_offset, line), (top, _)) in last_layout
             .visible_line_byte_offsets
             .iter()
             .zip(last_layout.lines.iter())
+            .zip(last_layout.row_extents())
         {
             let mut offset = line_offset;
             for (row, shaped) in line.wrapped_lines.iter().enumerate() {
-                let y = last_layout.local_row_y(row_offset);
-                let end = offset + shaped.len;
+                let y = top + row * last_layout.line_height;
+                let end = offset + line.segment_buffer_len(row);
                 let start_ix = range.start.max(offset);
                 let end_ix = range.end.min(end);
                 let is_last = row + 1 == line.wrapped_lines.len();
                 // A selected newline has a one-space cell, including empty lines.
                 // A wrap boundary is not a newline and must not get such a cell.
                 let newline = is_last && range.start <= end && range.end > end;
+                let hard_break = line.hard_break(row) && range.start < end && range.end >= end;
                 if start_ix < end_ix || newline {
                     let row_x = line.row_x(row, last_layout.content_width);
-                    let left = row_x + shaped.x_for_index(start_ix.min(end) - offset);
+                    let left = row_x
+                        + shaped.x_for_index(line.display_index(row, start_ix.min(end) - offset));
                     let right = row_x
-                        + if newline {
+                        + if newline || hard_break {
                             shaped.width + last_layout.space_width
                         } else {
-                            shaped.x_for_index(end_ix - offset)
+                            shaped.x_for_index(line.display_index(row, end_ix - offset))
                         };
-                    corners.push(Corners {
-                        top_left: point(left, y),
-                        top_right: point(right, y),
-                        bottom_left: point(left, y + last_layout.line_height),
-                        bottom_right: point(right, y + last_layout.line_height),
-                    });
+                    let (left, right) = (left.min(right), left.max(right));
+                    if left != right {
+                        corners.push(Corners {
+                            top_left: point(left, y),
+                            top_right: point(right, y),
+                            bottom_left: point(left, y + last_layout.line_height),
+                            bottom_right: point(right, y + last_layout.line_height),
+                        });
+                    }
                 }
                 offset = end;
-                row_offset += 1;
             }
         }
         (!corners.is_empty()).then_some(corners)
@@ -2319,12 +2331,15 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         abs_start: usize,
         base_runs: &[TextRun],
         markup: &super::state::Markup,
+        objects: &[InputInline],
         font_size: Pixels,
         window: &mut Window,
     ) -> Option<(ShapedLine, Vec<TextRun>, Option<ConcealMap>)> {
         let abs_end = abs_start + segment.len();
         let hits = |range: &Range<usize>| range.start < abs_end && range.end > abs_start;
-        if !markup.conceal.iter().any(hits)
+        let objects = objects.iter().filter(|object| hits(&object.range));
+        if objects.clone().next().is_none()
+            && !markup.conceal.iter().any(hits)
             && !markup.styles.iter().any(|(range, _)| hits(range))
             && !markup.fonts.iter().any(|(range, _)| hits(range))
         {
@@ -2333,43 +2348,27 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
         let mut display = String::with_capacity(segment.len());
         let mut to_display = vec![0; segment.len() + 1];
-        let mut i = 0;
-        while i < segment.len() {
-            let ch = segment[i..].chars().next().unwrap_or('\u{FFFD}');
-            let n = ch.len_utf8().min(segment.len() - i);
-            let abs = abs_start + i;
-            let hidden = markup.conceal.iter().any(|range| abs >= range.start && abs < range.end);
+        let mut to_buffer = vec![0];
+        let mut replacement = Vec::new();
+        let objects = objects.map(|object| (&object.range, &object.content));
+        let mut last_source_end = 0;
+        for (source, ch, object) in presented_chars(segment, abs_start, &markup.conceal, objects) {
             let at = display.len();
-            for b in 0..n {
-                to_display[i + b] = at;
+            to_display[last_source_end..source.end].fill(at);
+            last_source_end = source.end;
+            if let Some(object) = object {
+                replacement.push((at, object));
             }
-            if !hidden {
-                display.push(ch);
-            }
-            i += n;
+            display.push(ch);
+            to_buffer.resize(display.len() + 1, source.start);
+            to_buffer[at..display.len()].fill(source.start);
+            to_buffer[display.len()] = source.end;
         }
-        to_display[segment.len()] = display.len();
-
-        let mut to_buffer = vec![segment.len(); display.len() + 1];
-        to_buffer[0] = 0;
-        i = 0;
-        while i < segment.len() {
-            let ch = segment[i..].chars().next().unwrap_or('\u{FFFD}');
-            let n = ch.len_utf8().min(segment.len() - i);
-            let abs = abs_start + i;
-            let hidden = markup.conceal.iter().any(|range| abs >= range.start && abs < range.end);
-            if !hidden {
-                let at = to_display[i];
-                for b in 0..n {
-                    to_buffer[at + b] = i;
-                }
-                to_buffer[at + n] = i + n;
-            }
-            i += n;
-        }
-
+        to_display[last_source_end..].fill(display.len());
         let mut runs: Vec<TextRun> = Vec::new();
         let mut cursor = 0;
+        let mut replacement = replacement.into_iter().peekable();
+        let mut inline_objects = Vec::new();
         while cursor < display.len() {
             let buf = to_buffer.get(cursor).copied().unwrap_or(0);
             let ch = display[cursor..].chars().next().unwrap_or('\u{FFFD}');
@@ -2394,6 +2393,37 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     run.font.family = family.clone();
                 }
             }
+            if replacement.peek().is_some_and(|(at, _)| *at == cursor) {
+                let (_, object) = replacement.next().expect("checked above");
+                let drawing = match object {
+                    InlineContent::Image {
+                        size,
+                        image,
+                        placeholder,
+                    } => InlineDrawing::Image {
+                        size: *size,
+                        data: image.clone(),
+                        placeholder: *placeholder,
+                    },
+                    InlineContent::Label(label) => {
+                        let label_run = TextRun {
+                            len: label.len(),
+                            ..run.clone()
+                        };
+                        let line = window.text_system().shape_line(
+                            label.clone(),
+                            font_size,
+                            &[label_run],
+                            None,
+                        );
+                        InlineDrawing::Label(Box::new(line))
+                    }
+                };
+                inline_objects.push((cursor, drawing));
+                run.color = run.color.opacity(0.);
+                run.underline = None;
+                run.strikethrough = None;
+            }
             if let Some(last) = runs.last_mut()
                 && last.font == run.font
                 && last.color == run.color
@@ -2417,8 +2447,15 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 to_buffer[0] = range.start - abs_start;
             }
         }
-        let map = (display.len() != segment.len())
-            .then(|| ConcealMap::new(to_display, to_buffer).with_hard_break(hard_break.is_some()));
+        let widths: Vec<_> = inline_objects
+            .iter()
+            .map(|(at, object)| (*at, object.width()))
+            .collect();
+        let map = (display.len() != segment.len() || !inline_objects.is_empty()).then(|| {
+            ConcealMap::new(to_display, to_buffer)
+                .with_hard_break(hard_break.is_some())
+                .with_inline_objects(inline_objects)
+        });
         let text: SharedString = display.into();
         let shaped_runs = if text.is_empty() {
             vec![TextRun {
@@ -2432,7 +2469,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         } else {
             runs
         };
-        let shaped = window.text_system().shape_line(text, font_size, &shaped_runs, None);
+        let mut shaped = window
+            .text_system()
+            .shape_line(text, font_size, &shaped_runs, None);
+        if !widths.is_empty() {
+            let layout = layout_with_inline_widths(&shaped, &widths);
+            *std::ops::DerefMut::deref_mut(&mut shaped) = std::sync::Arc::new(layout);
+        }
         Some((shaped, shaped_runs, map))
     }
 
@@ -3190,6 +3233,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         line_abs + range.start,
                         &line_runs,
                         &state.markup,
+                        &state.presentation.objects,
                         font_size,
                         window,
                     )
@@ -3808,7 +3852,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             space_width,
             lines: Rc::new(vec![]),
             cursor_bounds: None,
-            text_align: state.text_align,
+            // Prose aligns each shaped row and scrolls overlong rows from their start.
+            text_align: if state.presentation.preserve_words {
+                TextAlign::Left
+            } else {
+                state.text_align
+            },
             content_width: bounds.size.width,
         };
 
@@ -3882,7 +3931,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // a native text view's natural alignment does; a field and a code
         // editor keep one alignment for the whole.
         for line in &mut lines {
-            line.align = if state.is_single_line() || state.is_code_editor() {
+            line.align = if state.justify {
+                TextAlign::Left
+            } else if state.explicit_text_align || state.is_single_line() || state.is_code_editor()
+            {
                 state.text_align
             } else {
                 line.start_align()
@@ -3954,6 +4006,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             state
                 .longest_line_width
                 .set(Some((key, longest_line_width)));
+        }
+        if state.presentation.preserve_words {
+            longest_line_width = lines
+                .iter()
+                .map(|line| line.longest_width)
+                .fold(longest_line_width, Pixels::max);
         }
         if state.tokens_visible() {
             longest_line_width = if let Some(width) = wrap_width {

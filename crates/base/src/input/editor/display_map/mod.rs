@@ -17,7 +17,9 @@ mod wrap_map;
 
 // Re-export public API
 pub use self::display_map::{DisplayMap, WrappingIndent};
-pub(crate) use self::text_wrapper::{ConcealMap, FontOverride, LineLayout};
+pub(crate) use self::text_wrapper::{
+    ConcealMap, FontOverride, InlineDrawing, LineLayout, layout_with_inline_widths, presented_chars,
+};
 
 // Re-export FoldRange and extract_fold_ranges
 pub use folding::FoldRange;

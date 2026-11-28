@@ -22,7 +22,7 @@ use sum_tree::{Bias, Dimensions, SumTree};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::input::{
-    Point as TreeSitterPoint, RopeExt, TabSize,
+    InlineContent, InputInline, Point as TreeSitterPoint, RopeExt, TabSize,
     layout::{LastLayout, WhitespaceIndicators},
     tab_stops::{expanded_width, tab_stop_width},
 };
@@ -180,6 +180,17 @@ fn measured_wrap_ranges(
     width: Pixels,
     wrapping_indent: WrappingIndent,
     scratch: &mut WrapScratch,
+    measure: impl FnMut(Range<usize>) -> Pixels,
+) -> MeasuredWrap {
+    measured_wrap_ranges_with_policy(text, width, wrapping_indent, scratch, false, measure)
+}
+
+fn measured_wrap_ranges_with_policy(
+    text: &str,
+    width: Pixels,
+    wrapping_indent: WrappingIndent,
+    scratch: &mut WrapScratch,
+    preserve_words: bool,
     mut measure: impl FnMut(Range<usize>) -> Pixels,
 ) -> MeasuredWrap {
     #[cfg(test)]
@@ -243,6 +254,12 @@ fn measured_wrap_ranges(
             && word_count > 0
         {
             words[word_count - 1]
+        } else if preserve_words {
+            let count = fitting_count(words.len(), |ix| fits(words[ix], None)).unwrap();
+            words
+                .get(count.saturating_sub(1))
+                .copied()
+                .unwrap_or(text.len())
         } else {
             // An oversized word retains the original complete-grapheme fallback. At least one
             // grapheme is consumed even when it is wider than the available viewport.
@@ -538,11 +555,6 @@ impl Measure {
         }
         font
     }
-
-    fn space(&self) -> Pixels {
-        let font_id = self.text.resolve_font(&self.base);
-        self.text.layout_width(font_id, self.font_size, ' ')
-    }
 }
 
 /// Batch GPUI's `LineLayout::x_for_index`: the first glyph in run/glyph order with
@@ -571,132 +583,76 @@ fn batch_x_for_indices<'a>(
         .collect()
 }
 
-/// Same break rules as GPUI's `LineWrapper::wrap_line`, over pre-measured characters, plus
-/// East Asian line-breaking (kinsoku): a line never starts with closing punctuation such as
-/// `。`, `，` or `」`, and never ends with opening punctuation such as `「` or `（`. The
-/// character that would be orphaned moves to the next line together with its neighbor.
-///
-/// `chars` are `(byte index in the line, char, width)` of the drawn characters.
-fn wrap_chars(chars: &[(usize, char, Pixels)], space: Pixels, wrap_width: Pixels) -> Vec<Boundary> {
-    const MAX_INDENT: u32 = 256;
-    let mut out = Vec::new();
-    let mut width = px(0.);
-    let mut first_non_whitespace = None;
-    let mut indent = None;
-    let mut last_candidate = 0;
-    let mut last_candidate_width = px(0.);
-    let mut last_wrap = 0;
-    let mut prev_c = '\0';
-    for (k, &(_, c, item_width)) in chars.iter().enumerate() {
-        if c == '\n' {
-            continue;
-        }
-        let opportunity = if is_word_char(c) { prev_c == ' ' && c != ' ' } else { c != ' ' };
-        if opportunity && first_non_whitespace.is_some() && !no_break_before(c) && !no_break_after(prev_c) {
-            last_candidate = k;
-            last_candidate_width = width;
-        }
-        if c != ' ' && first_non_whitespace.is_none() {
-            first_non_whitespace = Some(k);
-        }
-        width += item_width;
-        if width > wrap_width && k > last_wrap {
-            if let (None, Some(first)) = (indent, first_non_whitespace) {
-                indent = Some(MAX_INDENT.min((first - last_wrap) as u32));
+pub(crate) const INLINE_OBJECT: char = '\u{fffc}';
+
+/// Map a source segment to the characters it presents. A replacement is one
+/// atomic character, regardless of the number of source bytes it covers.
+pub(crate) fn presented_chars<'a, T: Clone + 'a>(
+    text: &'a str,
+    line_start: usize,
+    conceal: &'a [Range<usize>],
+    images: impl Iterator<Item = (&'a Range<usize>, T)> + 'a,
+) -> impl Iterator<Item = (Range<usize>, char, Option<T>)> + 'a {
+    let mut source = 0;
+    let mut images = images.peekable();
+    std::iter::from_fn(move || {
+        while let Some(ch) = text.get(source..)?.chars().next() {
+            let abs = line_start + source;
+            while images.peek().is_some_and(|(range, _)| range.start < abs) {
+                images.next();
             }
-            if last_candidate > last_wrap {
-                last_wrap = last_candidate;
-                width -= last_candidate_width;
-            } else {
-                last_wrap = k;
-                width = item_width;
+            if let Some((range, value)) = images.peek()
+                && range.start == abs
+                && let Some(end) = range.end.checked_sub(line_start)
+                && end > source
+                && text.is_char_boundary(end)
+            {
+                let item = (source..end, INLINE_OBJECT, Some(value.clone()));
+                source = end;
+                images.next();
+                return Some(item);
             }
-            last_candidate = 0;
-            if let Some(indent) = indent {
-                width += space * indent as f32;
+            let start = source;
+            source += ch.len_utf8();
+            if !conceal.iter().any(|range| range.contains(&abs)) {
+                return Some((start..source, ch, None));
             }
-            out.push(Boundary { ix: chars[last_wrap].0, next_indent: indent.unwrap_or(0) });
         }
-        prev_c = c;
+        None
+    })
+}
+
+/// Replace each object glyph's natural advance with its reserved image width.
+pub(crate) fn layout_with_inline_widths(
+    layout: &gpui::LineLayout,
+    images: &[(usize, Pixels)],
+) -> gpui::LineLayout {
+    let changes: Vec<_> = images
+        .iter()
+        .map(|&(at, width)| {
+            let after = at + INLINE_OBJECT.len_utf8();
+            (
+                after,
+                width - (layout.x_for_index(after) - layout.x_for_index(at)),
+            )
+        })
+        .collect();
+    let mut runs = layout.runs.clone();
+    for glyph in runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+        glyph.position.x += changes
+            .iter()
+            .filter(|&&(after, _)| after <= glyph.index)
+            .map(|&(_, delta)| delta)
+            .sum::<Pixels>();
     }
-    out
-}
-
-/// Characters GPUI keeps attached to the previous word.
-fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric()
-        || matches!(c, '\u{00C0}'..='\u{024F}' | '\u{0400}'..='\u{04FF}' | '\u{1E00}'..='\u{1EFF}')
-        || matches!(c, '\u{0300}'..='\u{036F}' | '\u{0980}'..='\u{09FF}')
-        || matches!(
-            c,
-            '-' | '_' | '.' | '\'' | '’' | '‘' | '$' | '%' | '@' | '#' | '^' | '~' | ',' | '=' | ':' | ';'
-        )
-        || matches!(c, '!' | ')' | ']' | '}' | '"' | '”' | '»' | '…' | '⋯')
-        || matches!(c, '\u{202F}' | '\u{00A0}' | '\u{2011}')
-}
-
-/// Closing punctuation and small kana that may not start a line.
-fn no_break_before(c: char) -> bool {
-    matches!(
-        c,
-        '。' | '，'
-            | '、'
-            | '．'
-            | '：'
-            | '；'
-            | '？'
-            | '！'
-            | '）'
-            | '」'
-            | '』'
-            | '】'
-            | '〕'
-            | '〉'
-            | '》'
-            | '］'
-            | '｝'
-            | '”'
-            | '’'
-            | '…'
-            | '‥'
-            | '・'
-            | '〜'
-            | 'ー'
-            | '々'
-            | 'ぁ'
-            | 'ぃ'
-            | 'ぅ'
-            | 'ぇ'
-            | 'ぉ'
-            | 'っ'
-            | 'ゃ'
-            | 'ゅ'
-            | 'ょ'
-            | 'ァ'
-            | 'ィ'
-            | 'ゥ'
-            | 'ェ'
-            | 'ォ'
-            | 'ッ'
-            | 'ャ'
-            | 'ュ'
-            | 'ョ'
-            | '%'
-            | ','
-            | '.'
-            | ':'
-            | ';'
-            | '?'
-            | '!'
-            | ')'
-            | ']'
-            | '}'
-    )
-}
-
-/// Opening punctuation that may not end a line.
-fn no_break_after(c: char) -> bool {
-    matches!(c, '（' | '「' | '『' | '【' | '〔' | '〈' | '《' | '［' | '｛' | '“' | '‘' | '(' | '[' | '{')
+    gpui::LineLayout {
+        width: layout.width + changes.iter().map(|&(_, delta)| delta).sum::<Pixels>(),
+        runs,
+        len: layout.len,
+        ascent: layout.ascent,
+        descent: layout.descent,
+        font_size: layout.font_size,
+    }
 }
 
 /// Used to prepare the text with soft wrap to be get lines to displayed in the Editor.
@@ -715,6 +671,8 @@ pub(crate) struct TextWrapper {
     hard_breaks: Vec<Range<usize>>,
     /// Ranges drawn in another weight, slant or family than `font`.
     fonts: Vec<(Range<usize>, FontOverride)>,
+    objects: Vec<InputInline>,
+    preserve_words: bool,
     wrapping_indent: WrappingIndent,
     /// Spaces per tab stop, so tabs are measured as they are drawn.
     tab_size: usize,
@@ -745,6 +703,8 @@ impl TextWrapper {
             conceal: Vec::new(),
             hard_breaks: Vec::new(),
             fonts: Vec::new(),
+            objects: Vec::new(),
+            preserve_words: false,
             wrapping_indent: WrappingIndent::default(),
             tab_size: TabSize::default().tab_size,
             lines: SumTree::new(&()),
@@ -917,17 +877,31 @@ impl TextWrapper {
         conceal: Vec<Range<usize>>,
         mut hard_breaks: Vec<Range<usize>>,
         fonts: Vec<(Range<usize>, FontOverride)>,
+        presentation: crate::input::TextPresentation,
         cx: &mut App,
     ) {
         hard_breaks.retain(|range| !range.is_empty());
         hard_breaks.sort_unstable_by_key(|range| (range.start, range.end));
         hard_breaks.dedup();
-        if conceal == self.conceal && hard_breaks == self.hard_breaks && fonts == self.fonts {
+        let same_objects = presentation.objects.len() == self.objects.len()
+            && presentation
+                .objects
+                .iter()
+                .zip(&self.objects)
+                .all(|(a, b)| a.layout_eq(b));
+        self.objects = presentation.objects;
+        if conceal == self.conceal
+            && hard_breaks == self.hard_breaks
+            && fonts == self.fonts
+            && same_objects
+            && presentation.preserve_words == self.preserve_words
+        {
             return;
         }
         self.conceal = conceal;
         self.hard_breaks = hard_breaks;
         self.fonts = fonts;
+        self.preserve_words = presentation.preserve_words;
         self.update_all(&self.text.clone(), cx);
     }
 
@@ -987,25 +961,55 @@ impl TextWrapper {
         line_start: usize,
         conceal: &[Range<usize>],
         fonts: &[(Range<usize>, FontOverride)],
+        objects: &[InputInline],
+        preserve_words: bool,
         wrap_width: Pixels,
+        wrapping_indent: WrappingIndent,
+        scratch: &mut WrapScratch,
     ) -> Vec<Boundary> {
         let line_end = line_start + line.len();
         let overlaps = |range: &Range<usize>| range.start < line_end && range.end > line_start;
-        let conceal: SmallVec<[&Range<usize>; 4]> = conceal.iter().filter(|range| overlaps(range)).collect();
         let fonts: SmallVec<[&(Range<usize>, FontOverride); 4]> =
             fonts.iter().filter(|(range, _)| overlaps(range)).collect();
 
         let mut display = String::with_capacity(line.len());
         let mut runs: Vec<TextRun> = Vec::new();
-        // (byte index in `line`, char, byte index in `display`)
+        // (byte index in `line`, byte index in `display`)
         let mut drawn = Vec::with_capacity(line.len());
-        for (i, ch) in line.char_indices() {
-            let abs = line_start + i;
-            if conceal.iter().any(|range| range.contains(&abs)) {
-                continue;
+        let mut widths = Vec::new();
+        let objects = objects
+            .iter()
+            .filter(|o| overlaps(&o.range))
+            .map(|o| (&o.range, &o.content));
+        for (source, ch, object) in presented_chars(line, line_start, conceal, objects) {
+            let abs = line_start + source.start;
+            let font = measure.font(
+                fonts
+                    .iter()
+                    .filter(|(range, _)| range.contains(&abs))
+                    .map(|(_, font)| font),
+            );
+            if let Some(object) = object {
+                let width = match object {
+                    InlineContent::Image { size, .. } => size.width,
+                    InlineContent::Label(label) => {
+                        measure
+                            .text
+                            .layout_line(
+                                label,
+                                measure.font_size,
+                                &[TextRun {
+                                    len: label.len(),
+                                    font: font.clone(),
+                                    ..Default::default()
+                                }],
+                                None,
+                            )
+                            .width
+                    }
+                };
+                widths.push((display.len(), width));
             }
-            let font =
-                measure.font(fonts.iter().filter(|(range, _)| range.contains(&abs)).map(|(_, font)| font));
             match runs.last_mut() {
                 Some(run) if run.font == font => run.len += ch.len_utf8(),
                 _ => runs.push(TextRun {
@@ -1017,21 +1021,51 @@ impl TextWrapper {
                     strikethrough: None,
                 }),
             }
-            drawn.push((i, ch, display.len()));
+            drawn.push((source.start, display.len()));
             display.push(ch);
         }
         if display.is_empty() {
             return Vec::new();
         }
-        let layout = measure.text.layout_line(&display, measure.font_size, &runs, None);
+        let layout = measure
+            .text
+            .layout_line(&display, measure.font_size, &runs, None);
+        let adjusted;
+        let layout = if widths.is_empty() {
+            &*layout
+        } else {
+            adjusted = layout_with_inline_widths(&layout, &widths);
+            &adjusted
+        };
+        if layout.width <= wrap_width {
+            return Vec::new();
+        }
+        drawn.push((line.len(), display.len()));
         let positions = batch_x_for_indices(
             layout.runs.iter().flat_map(|run| run.glyphs.iter()),
             layout.width,
-            drawn.iter().map(|&(_, _, at)| at).chain(std::iter::once(display.len())),
+            drawn.iter().map(|&(_, at)| at),
         );
-        let chars: Vec<(usize, char, Pixels)> =
-            drawn.iter().zip(positions.windows(2)).map(|(&(i, ch, _), xs)| (i, ch, xs[1] - xs[0])).collect();
-        wrap_chars(&chars, measure.space(), wrap_width)
+        let index = |at| {
+            drawn
+                .binary_search_by_key(&at, |&(_, at)| at)
+                .expect("display character boundary")
+        };
+        measured_wrap_ranges_with_policy(
+            &display,
+            wrap_width,
+            wrapping_indent,
+            scratch,
+            preserve_words,
+            |range| positions[index(range.end)] - positions[index(range.start)],
+        )
+        .boundaries
+        .into_iter()
+        .map(|boundary| Boundary {
+            ix: drawn[index(boundary.ix)].0,
+            ..boundary
+        })
+        .collect()
     }
 
     /// Update the text wrapper and recalculate the wrapped lines.
@@ -1089,6 +1123,8 @@ impl TextWrapper {
         let text_system = gpui::WindowTextSystem::new(cx.text_system().clone());
         let conceal = std::mem::take(&mut self.conceal);
         let fonts = std::mem::take(&mut self.fonts);
+        let objects = std::mem::take(&mut self.objects);
+        let preserve_words = self.preserve_words;
         let presented_measure = Measure {
             text: WindowTextSystem::new(cx.text_system().clone()),
             base: self.font.clone(),
@@ -1165,9 +1201,12 @@ impl TextWrapper {
             }
             if fragments.is_empty() {
                 let line_end = line_start + line_str.len();
-                let overlaps = |range: &Range<usize>| range.start < line_end && range.end > line_start;
-                if conceal.iter().any(overlaps)
+                let overlaps =
+                    |range: &Range<usize>| range.start < line_end && range.end > line_start;
+                if preserve_words
+                    || conceal.iter().any(overlaps)
                     || fonts.iter().any(|(range, _)| overlaps(range))
+                    || objects.iter().any(|object| overlaps(&object.range))
                 {
                     // Concealment and mixed-font runs need whole-line glyph positions. Their
                     // source-indexed boundaries do not provide a safe incremental width range.
@@ -1177,7 +1216,11 @@ impl TextWrapper {
                         line_start,
                         &conceal,
                         &fonts,
+                        &objects,
+                        preserve_words,
                         wrap_width,
+                        wrapping_indent,
+                        &mut scratch,
                     ));
                 }
                 if let Some(monospace) = &monospace
@@ -1232,6 +1275,7 @@ impl TextWrapper {
         drop(wrap_line);
         self.conceal = conceal;
         self.fonts = fonts;
+        self.objects = objects;
         scratch.release_excess();
         self.scratch = scratch;
         char_widths.release_excess();
@@ -1710,8 +1754,6 @@ pub(crate) struct LineLayout {
     /// Per wrapped segment, when markers were omitted from the shaped text.
     /// Empty means every segment is shaped as its buffer bytes.
     conceal: Vec<Option<ConcealMap>>,
-    /// Shaped rows retained for justification, which adjusts glyphs before caching them again.
-    shaped_lines: Vec<ShapedLine>,
 }
 
 /// Buffer bytes omitted from a shaped segment, and how to translate indexes.
@@ -1722,15 +1764,44 @@ pub(crate) struct ConcealMap {
     to_buffer: Vec<usize>,
     /// This segment ends in a concealed newline, not a shared soft-wrap boundary.
     hard_break: bool,
+    inline_objects: Vec<(usize, InlineDrawing)>,
+}
+
+pub(crate) enum InlineDrawing {
+    Image {
+        size: Size<Pixels>,
+        data: Option<std::sync::Arc<gpui::RenderImage>>,
+        placeholder: gpui::Hsla,
+    },
+    Label(Box<ShapedLine>),
+}
+
+impl InlineDrawing {
+    pub(crate) fn width(&self) -> Pixels {
+        match self {
+            Self::Image { size, .. } => size.width,
+            Self::Label(line) => line.width,
+        }
+    }
 }
 
 impl ConcealMap {
     pub(crate) fn new(to_display: Vec<usize>, to_buffer: Vec<usize>) -> Self {
-        Self { to_display, to_buffer, hard_break: false }
+        Self {
+            to_display,
+            to_buffer,
+            hard_break: false,
+            inline_objects: Vec::new(),
+        }
     }
 
     pub(crate) fn with_hard_break(mut self, hard_break: bool) -> Self {
         self.hard_break = hard_break;
+        self
+    }
+
+    pub(crate) fn with_inline_objects(mut self, objects: Vec<(usize, InlineDrawing)>) -> Self {
+        self.inline_objects = objects;
         self
     }
 
@@ -1767,10 +1838,13 @@ impl LineLayout {
             if extra <= px(0.) {
                 continue;
             }
-            let Some(line) = self.shaped_lines.get_mut(i) else {
+            let Some(line) = self.wrapped_lines[i].shaped_text_mut() else {
                 continue;
             };
             let clusters: Vec<_> = line.text.grapheme_indices(true).collect();
+            let breaks: Vec<_> = unicode_linebreak::linebreaks(&line.text)
+                .map(|(ix, _)| ix)
+                .collect();
             let mut gaps = Vec::new();
             for pair in clusters.windows(2) {
                 let (at, left) = pair[0];
@@ -1779,6 +1853,7 @@ impl LineLayout {
                 let b = right.chars().next().unwrap();
                 if (left == " " && at > 0 && !right.chars().all(char::is_whitespace))
                     || ((cjk(a) || cjk(b))
+                        && breaks.binary_search(&next).is_ok()
                         && !opening(a)
                         && !closing(b)
                         && !a.is_whitespace()
@@ -1831,7 +1906,6 @@ impl LineLayout {
             whitespace_indicators: None,
             has_background: false,
             conceal: Vec::new(),
-            shaped_lines: Vec::new(),
         }
     }
 
@@ -1852,7 +1926,7 @@ impl LineLayout {
         self
     }
 
-    fn segment_buffer_len(&self, index: usize) -> usize {
+    pub(crate) fn segment_buffer_len(&self, index: usize) -> usize {
         self.conceal
             .get(index)
             .and_then(|map| map.as_ref())
@@ -1860,12 +1934,19 @@ impl LineLayout {
             .unwrap_or_else(|| self.wrapped_lines.get(index).map(|line| line.len).unwrap_or(0))
     }
 
-    fn display_index(&self, segment: usize, buffer: usize) -> usize {
+    pub(crate) fn display_index(&self, segment: usize, buffer: usize) -> usize {
         self.conceal
             .get(segment)
             .and_then(|map| map.as_ref())
             .map(|map| map.to_display(buffer))
             .unwrap_or(buffer)
+    }
+
+    pub(crate) fn hard_break(&self, row: usize) -> bool {
+        self.conceal
+            .get(row)
+            .and_then(Option::as_ref)
+            .is_some_and(|map| map.hard_break)
     }
 
     fn buffer_index(&self, segment: usize, display: usize) -> usize {
@@ -1929,11 +2010,12 @@ impl LineLayout {
             .wrapped_lines
             .get(line_index)
             .map_or(px(0.), |line| line.width);
+        let spare = (content_width - indent - width).max(px(0.));
         indent
             + match self.align {
                 TextAlign::Left => px(0.),
-                TextAlign::Center => (content_width - width).half().max(px(0.)),
-                TextAlign::Right => (content_width - width).max(px(0.)),
+                TextAlign::Center => spare.half(),
+                TextAlign::Right => spare,
             }
     }
 
@@ -1946,12 +2028,10 @@ impl LineLayout {
         self.len = wrapped_lines.iter().map(|l| l.len).sum();
         let width = wrapped_lines.iter().map(|l| l.width).max().unwrap_or_default();
         self.longest_width = width;
-        self.shaped_lines = wrapped_lines.to_vec();
         self.wrapped_lines = wrapped_lines.into_iter().map(InputLine::from).collect();
     }
 
     pub(crate) fn inline_lines(mut self, lines: SmallVec<[InputLine; 1]>) -> Self {
-        self.shaped_lines.clear();
         self.len = lines.iter().map(|line| line.len).sum();
         self.longest_width = lines
             .iter()
@@ -2197,14 +2277,40 @@ impl LineLayout {
         cx: &mut App,
     ) {
         for (ix, line) in self.wrapped_lines.iter().enumerate() {
-            _ = line.paint(
-                pos + point(self.row_x(ix, content_width), ix * line_height),
-                line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            let origin = pos + point(self.row_x(ix, content_width), ix * line_height);
+            _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+            if let Some(map) = self.conceal.get(ix).and_then(Option::as_ref) {
+                for (at, inline) in &map.inline_objects {
+                    let start = origin + point(line.x_for_index(*at), px(0.));
+                    match inline {
+                        InlineDrawing::Image {
+                            size,
+                            data,
+                            placeholder,
+                        } => {
+                            let bounds = Bounds::new(
+                                start + point(px(0.), (line_height - size.height).half()),
+                                *size,
+                            );
+                            if let Some(image) = data {
+                                _ = window.paint_image(
+                                    bounds,
+                                    bounds,
+                                    Default::default(),
+                                    image.clone(),
+                                    0,
+                                    false,
+                                );
+                            } else {
+                                window.paint_quad(gpui::fill(bounds, *placeholder));
+                            }
+                        }
+                        InlineDrawing::Label(label) => {
+                            _ = label.paint(start, line_height, TextAlign::Left, None, window, cx);
+                        }
+                    }
+                }
+            }
         }
 
         // Paint whitespace indicators
@@ -2360,7 +2466,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn presented_wrap_matches_gpui_with_conceal_and_mixed_fonts(cx: &mut gpui::TestAppContext) {
+    fn presented_wrap_uses_shaped_grapheme_widths_with_conceal_and_mixed_fonts(
+        cx: &mut gpui::TestAppContext,
+    ) {
         cx.update(|cx| {
             let measure = Measure {
                 text: WindowTextSystem::new(cx.text_system().clone()),
@@ -2395,14 +2503,18 @@ mod tests {
                 strikethrough: None,
             })
             .collect();
-            let layout = measure.text.layout_line(display, measure.font_size, &runs, None);
-            let visible_source = source.char_indices().filter(|&(_, ch)| ch != '*' && ch != '~');
-            let chars: Vec<_> = display
+            let layout = measure
+                .text
+                .layout_line(display, measure.font_size, &runs, None);
+            let visible_source = source
+                .char_indices()
+                .filter(|&(_, ch)| ch != '*' && ch != '~');
+            let source_offsets: Vec<_> = display
                 .char_indices()
                 .zip(visible_source)
                 .map(|((at, ch), (source_at, source_ch))| {
                     assert_eq!(ch, source_ch);
-                    (source_at, ch, layout.x_for_index(at + ch.len_utf8()) - layout.x_for_index(at))
+                    (at, source_at)
                 })
                 .collect();
             let conceal: Vec<_> = source
@@ -2410,10 +2522,36 @@ mod tests {
                 .chain(source.match_indices("~~"))
                 .map(|(at, marker)| line_start + at..line_start + at + marker.len())
                 .collect();
+            let mut scratch = WrapScratch::default();
             for width in [px(1.), px(35.), px(75.), px(1000.)] {
-                let expected = wrap_chars(&chars, measure.space(), width);
-                let actual =
-                    TextWrapper::wrap_presented_line(&measure, source, line_start, &conceal, &fonts, width);
+                let expected =
+                    measured_wrap_ranges(display, width, WrappingIndent::Same, &mut scratch, |r| {
+                        layout.x_for_index(r.end) - layout.x_for_index(r.start)
+                    })
+                    .boundaries
+                    .into_iter()
+                    .map(|b| {
+                        let at = source_offsets
+                            .binary_search_by_key(&b.ix, |&(at, _)| at)
+                            .unwrap();
+                        Boundary {
+                            ix: source_offsets[at].1,
+                            ..b
+                        }
+                    })
+                    .collect();
+                let actual = TextWrapper::wrap_presented_line(
+                    &measure,
+                    source,
+                    line_start,
+                    &conceal,
+                    &fonts,
+                    &[],
+                    false,
+                    width,
+                    WrappingIndent::Same,
+                    &mut scratch,
+                );
                 let boundaries = |items: Vec<Boundary>| {
                     items.into_iter().map(|b| (b.ix, b.next_indent)).collect::<Vec<_>>()
                 };
@@ -2426,7 +2564,11 @@ mod tests {
                     line_start,
                     &[line_start..line_start + source.len()],
                     &fonts,
+                    &[],
+                    false,
                     px(1.),
+                    WrappingIndent::Same,
+                    &mut scratch,
                 )
                 .is_empty()
             );
@@ -2841,7 +2983,13 @@ mod tests {
             let text = Rope::from("前\n甲<br><br>乙<br>\n后");
             let breaks = vec![7..11, 11..15, 18..22];
             wrapper.update_all(&text, cx);
-            wrapper.set_conceal(breaks.clone(), breaks.clone(), vec![], cx);
+            wrapper.set_conceal(
+                breaks.clone(),
+                breaks.clone(),
+                vec![],
+                Default::default(),
+                cx,
+            );
             assert_eq!(wrapper.lines_count(), 3);
             assert_eq!(wrapper.buffer_line_to_wrap_row_range(1), 1..5);
             for (row, start, end) in [(1, 4, 7), (2, 11, 11), (3, 15, 18), (4, 22, 22)] {
@@ -2851,9 +2999,9 @@ mod tests {
                 }
             }
             // Changing only hard breaks must invalidate the layout, even with wrapping off.
-            wrapper.set_conceal(breaks.clone(), vec![], vec![], cx);
+            wrapper.set_conceal(breaks.clone(), vec![], vec![], Default::default(), cx);
             assert_eq!(wrapper.len(), 3);
-            wrapper.set_conceal(breaks.clone(), breaks, vec![], cx);
+            wrapper.set_conceal(breaks.clone(), breaks, vec![], Default::default(), cx);
             assert_eq!(wrapper.len(), 6);
             assert_eq!(wrapper.text().to_string(), text.to_string());
         });
@@ -2911,7 +3059,13 @@ mod tests {
             let mut text = Rope::from(format!("{}甲", "<br>".repeat(256)));
             let breaks: Vec<_> = (0..256).map(|i| i * 4..i * 4 + 4).collect();
             let mut wrapper = TextWrapper::new(test_font(), px(14.), Some(px(1.)));
-            wrapper.set_conceal(breaks.clone(), breaks.clone(), vec![], cx);
+            wrapper.set_conceal(
+                breaks.clone(),
+                breaks.clone(),
+                vec![],
+                Default::default(),
+                cx,
+            );
             wrapper.update_all(&text, cx);
             for indent in [WrappingIndent::Same, WrappingIndent::None] {
                 wrapper.set_wrapping_indent(indent, cx);

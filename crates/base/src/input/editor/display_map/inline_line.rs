@@ -34,6 +34,13 @@ impl From<ShapedLine> for InputLine {
     }
 }
 impl InputLine {
+    pub(crate) fn shaped_text_mut(&mut self) -> Option<&mut ShapedLine> {
+        match &mut self.content {
+            Content::Text(line) => Some(line),
+            Content::Inline(_) => None,
+        }
+    }
+
     pub(crate) fn inline(text: SharedString, fragments: Vec<InlineFragment>) -> Self {
         let width = fragments.last().map_or(px(0.), |f| f.x + f.width);
         Self {

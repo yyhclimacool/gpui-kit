@@ -148,9 +148,11 @@ impl WrapMap {
         conceal: Vec<Range<usize>>,
         hard_breaks: Vec<Range<usize>>,
         fonts: Vec<(Range<usize>, super::text_wrapper::FontOverride)>,
+        presentation: crate::input::TextPresentation,
         cx: &mut App,
     ) {
-        self.wrapper.set_conceal(conceal, hard_breaks, fonts, cx);
+        self.wrapper
+            .set_conceal(conceal, hard_breaks, fonts, presentation, cx);
     }
 
     /// Ensure text is prepared (initializes wrapper if needed)

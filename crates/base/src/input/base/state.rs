@@ -357,6 +357,83 @@ impl ColumnarPoint {
     }
 }
 
+/// A replacement for a range of UTF-8 source bytes. The source remains in the
+/// buffer for selection, copying and editing.
+#[derive(Clone, PartialEq)]
+pub struct InputInline {
+    pub(crate) range: Range<usize>,
+    pub(crate) content: InlineContent,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) enum InlineContent {
+    Image {
+        size: gpui::Size<Pixels>,
+        image: Option<std::sync::Arc<gpui::RenderImage>>,
+        placeholder: Hsla,
+    },
+    Label(SharedString),
+}
+
+impl InputInline {
+    pub fn image(
+        range: Range<usize>,
+        size: gpui::Size<Pixels>,
+        image: Option<std::sync::Arc<gpui::RenderImage>>,
+        placeholder: Hsla,
+    ) -> Self {
+        Self {
+            range,
+            content: InlineContent::Image {
+                size,
+                image,
+                placeholder,
+            },
+        }
+    }
+
+    /// Present an atomic label in the source range's font, color and decoration.
+    pub fn label(range: Range<usize>, text: SharedString) -> Self {
+        Self {
+            range,
+            content: InlineContent::Label(text),
+        }
+    }
+
+    pub(crate) fn layout_eq(&self, other: &Self) -> bool {
+        self.range == other.range
+            && match (&self.content, &other.content) {
+                (InlineContent::Image { size: a, .. }, InlineContent::Image { size: b, .. }) => {
+                    a == b
+                }
+                (InlineContent::Label(a), InlineContent::Label(b)) => a == b,
+                _ => false,
+            }
+    }
+}
+
+/// Extra layout rules for presenting editable prose.
+#[derive(Clone, Default, PartialEq)]
+pub struct TextPresentation {
+    pub(crate) objects: Vec<InputInline>,
+    pub(crate) preserve_words: bool,
+}
+
+impl TextPresentation {
+    /// Allow an indivisible word to overflow a row when it exceeds the available width.
+    pub fn preserve_words(mut self, preserve: bool) -> Self {
+        self.preserve_words = preserve;
+        self
+    }
+
+    /// Ranges must be non-overlapping and each stay within one source line.
+    pub fn inline_objects(mut self, mut objects: Vec<InputInline>) -> Self {
+        objects.sort_unstable_by_key(|object| (object.range.start, object.range.end));
+        self.objects = objects;
+        self
+    }
+}
+
 /// Presentation hints for a textarea: byte ranges to omit from shaping, and styles
 /// for the bytes that stay. Indexes are UTF-8 offsets in the buffer. Empty means
 /// the buffer is shown as typed.
@@ -491,6 +568,7 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) text: Rope,
     /// Marker hiding and inline styles. Empty for ordinary inputs.
     pub(super) markup: Markup,
+    pub(super) presentation: TextPresentation,
     pub(super) display_map: DisplayMap,
     pub(super) undo_manager: UndoManager,
     pub(super) inline_tokens: Option<Box<super::inline_tokens::InlineTokenStore>>,
@@ -561,6 +639,7 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(crate) disabled: bool,
     pub(crate) readonly: bool,
     pub(crate) text_align: TextAlign,
+    pub(super) explicit_text_align: bool,
     pub(crate) justify: bool,
     pub(super) masked: bool,
     pub(super) clean_on_escape: bool,
@@ -949,14 +1028,26 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     /// Replace marker-hiding ranges and inline styles. No-op when unchanged.
     pub fn set_markup(&mut self, markup: Markup, cx: &mut Context<Self>) {
-        if self.markup == markup {
+        self.set_text_presentation(markup, TextPresentation::default(), cx);
+    }
+
+    /// Update the display projection without changing the buffer, selection or IME state.
+    pub fn set_text_presentation(
+        &mut self,
+        markup: Markup,
+        presentation: TextPresentation,
+        cx: &mut Context<Self>,
+    ) {
+        if self.markup == markup && self.presentation == presentation {
             return;
         }
         self.markup = markup;
+        self.presentation = presentation;
         self.display_map.set_conceal(
             self.markup.conceal.clone(),
             self.markup.hard_breaks.clone(),
             self.markup.font_overrides(),
+            self.presentation.clone(),
             cx,
         );
         if self.is_multi_line() {
@@ -966,11 +1057,12 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub fn set_text_align(&mut self, text_align: TextAlign, cx: &mut Context<Self>) {
-        if self.text_align == text_align {
+        if self.explicit_text_align && self.text_align == text_align {
             return;
         }
 
         self.text_align = text_align;
+        self.explicit_text_align = true;
         cx.notify();
     }
 
@@ -1065,6 +1157,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             selection_focus: None,
             text: "".into(),
             markup: Markup::default(),
+            presentation: TextPresentation::default(),
             display_map: DisplayMap::new(text_style.font(), window.rem_size(), None),
             search_session: super::SearchSession::default(),
             search_activation_revision: 0,
@@ -1097,6 +1190,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             disabled: false,
             readonly: false,
             text_align: TextAlign::Left,
+            explicit_text_align: false,
             justify: false,
             masked: false,
             clean_on_escape: false,
@@ -3850,7 +3944,10 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn offset_for_point(&self, position: Point<Pixels>) -> Option<usize> {
         let bounds = self.last_bounds?;
         self.last_layout.as_ref()?;
-        bounds.contains(&position).then(|| self.index_for_mouse_position(position).0)
+        bounds.contains(&position).then(|| {
+            let (offset, _) = self.index_for_mouse_position(position);
+            self.cursor_boundary(offset, Bias::Left)
+        })
     }
 
     /// Resolve a mouse position to a text offset, the caret affinity to use for it, and
@@ -4484,27 +4581,57 @@ impl<M: InputModeKind> InputBaseState<M> {
     ///
     /// Returns `None` when the requested range is not currently laid out or visible.
     pub fn range_to_bounds(&self, range: &Range<usize>) -> Option<Bounds<Pixels>> {
-        let Some(last_layout) = self.last_layout.as_ref() else {
-            return None;
-        };
+        let origin = self.last_bounds?.origin;
+        if range.is_empty() {
+            return self.caret_bounds_at(range.start, origin);
+        }
+        self.range_rects(range, origin)
+            .and_then(|rows| rows.reduce(|a, b| a.union(&b)))
+            .or_else(|| {
+                let (_, _, start) = self.line_and_position_for_offset(range.start);
+                let (_, _, end) = self.line_and_position_for_offset(range.end);
+                let start = start.filter(|start| Some(*start) == end)?;
+                let height = self.last_layout.as_ref()?.line_height;
+                Some(Bounds::new(origin + start, gpui::size(px(0.), height)))
+            })
+    }
 
-        let Some(last_bounds) = self.last_bounds else {
-            return None;
-        };
+    /// Bounds of the part of a source range drawn on the visual row at `y`.
+    pub fn range_bounds_on_row(&self, range: &Range<usize>, y: Pixels) -> Option<Bounds<Pixels>> {
+        self.range_rects(range, self.last_bounds?.origin)?
+            .find(|bounds| bounds.top() <= y && y < bounds.bottom())
+    }
 
-        let (_, _, start_pos) = self.line_and_position_for_offset(range.start);
-        let (_, _, end_pos) = self.line_and_position_for_offset(range.end);
+    fn range_rects(
+        &self,
+        range: &Range<usize>,
+        origin: Point<Pixels>,
+    ) -> Option<impl Iterator<Item = Bounds<Pixels>>> {
+        let layout = self.last_layout.as_ref()?;
+        let origin = origin + point(layout.line_number_width, px(0.));
+        let corners = TextElement::<M>::layout_range_corners(range, layout)?;
+        Some(
+            corners.into_iter().map(move |row| {
+                Bounds::from_corners(origin + row.top_left, origin + row.bottom_right)
+            }),
+        )
+    }
 
-        let Some(start_pos) = start_pos else {
-            return None;
-        };
-        let Some(end_pos) = end_pos else {
-            return None;
-        };
-
-        Some(Bounds::from_corners(
-            last_bounds.origin + start_pos,
-            last_bounds.origin + end_pos + point(px(0.), last_layout.line_height),
+    fn caret_bounds_at(&self, offset: usize, origin: Point<Pixels>) -> Option<Bounds<Pixels>> {
+        let layout = self.last_layout.as_ref()?;
+        if offset == self.cursor()
+            && let Some(bounds) = layout.cursor_bounds
+        {
+            let top = bounds.top() - (layout.line_height - bounds.size.height) / 2.;
+            return Some(Bounds::new(
+                point(bounds.left(), top),
+                gpui::size(px(1.), layout.line_height),
+            ));
+        }
+        let (_, _, position) = self.line_and_position_for_offset(offset);
+        Some(Bounds::new(
+            origin + position?,
+            gpui::size(px(1.), layout.line_height),
         ))
     }
 
@@ -5297,70 +5424,17 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let last_layout = self.last_layout.as_ref()?;
-        let line_height = last_layout.line_height;
-        let line_number_width = last_layout.line_number_width;
         let range = self.range_from_utf16(&range_utf16);
-
-        let mut start_origin = None;
-        let mut end_origin = None;
-        let line_number_origin = point(line_number_width, px(0.));
-        let mut row_offset: isize = 0;
-
-        let start_row = self
-            .text
-            .offset_to_point(range.start.min(self.text.len()))
-            .row;
-        let end_row = self
-            .text
-            .offset_to_point(range.end.min(self.text.len()))
-            .row;
-
-        for (vi, line) in last_layout.lines.iter().enumerate() {
-            if start_origin.is_some() && end_origin.is_some() {
-                break;
-            }
-
-            let y_offset = last_layout.local_row_y(row_offset);
-            let buffer_line = last_layout.visible_buffer_lines[vi];
-            let index_offset = last_layout.visible_line_byte_offsets[vi];
-
-            if start_origin.is_none() && buffer_line == start_row {
-                let local_offset = range.start.saturating_sub(index_offset).min(line.len());
-                let p = line
-                    .position_for_index(local_offset, last_layout, false)
-                    .unwrap_or_else(|| point(px(0.), px(0.)));
-                start_origin = Some(p + point(px(0.), y_offset));
-            }
-
-            if end_origin.is_none() && buffer_line == end_row {
-                let local_offset = range.end.saturating_sub(index_offset).min(line.len());
-                let p = line
-                    .position_for_index(local_offset, last_layout, false)
-                    .unwrap_or_else(|| point(px(0.), px(0.)));
-                end_origin = Some(p + point(px(0.), y_offset));
-            }
-
-            row_offset += line.wrapped_lines.len() as isize;
+        // A platform candidate window anchors to the first painted row of its marked text.
+        if !range.is_empty()
+            && let Some(row) = self
+                .range_rects(&range, bounds.origin)
+                .and_then(|mut rows| rows.next())
+        {
+            return Some(row);
         }
-
-        let start_origin = start_origin.or_else(|| {
-            let offset = self.last_cursor.or(Some(self.cursor()))?;
-            let (_, _, origin) = self.line_and_position_for_offset(offset);
-            origin.map(|origin| origin - line_number_origin)
-        })?;
-        let mut end_origin = end_origin.unwrap_or(start_origin);
-        // Ensure at same line.
-        end_origin.y = start_origin.y;
-        if end_origin.x <= start_origin.x {
-            end_origin.x = start_origin.x + px(1.);
-        }
-
-        Some(Bounds::from_corners(
-            bounds.origin + line_number_origin + start_origin,
-            // + line_height for show IME panel under the cursor line.
-            bounds.origin + line_number_origin + point(end_origin.x, end_origin.y + line_height),
-        ))
+        self.caret_bounds_at(range.start, bounds.origin)
+            .or_else(|| self.caret_bounds_at(self.cursor(), bounds.origin))
     }
 
     fn character_index_for_point(
