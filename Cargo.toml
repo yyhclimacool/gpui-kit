@@ -1,5 +1,6 @@
 [workspace]
 default-members = ["crates/story"]
+exclude = ["patches/gpui-pre-macos"]
 members = [
     "crates/kit",
     "crates/base",
